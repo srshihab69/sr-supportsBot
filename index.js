@@ -1,8 +1,3 @@
-/**
- * SR AdNet — Telegram Support & In-House "SR-Brain" AI Assistant
- * Stack: Express + node-telegram-bot-api + Firebase Admin (Firestore + RTDB)
- * No third-party AI APIs. All NLP/diagnostics run locally in this process.
- */
 'use strict';
 require('dotenv').config();
 
@@ -12,9 +7,6 @@ const express = require('express');
 const TelegramBot = require('node-telegram-bot-api');
 const admin = require('firebase-admin');
 
-/* =====================================================================
- * 1. CONFIGURATION
- * ===================================================================== */
 const CONFIG = {
   BOT_TOKEN: process.env.BOT_TOKEN || '',
   BOT_MODE: (process.env.BOT_MODE || 'polling').toLowerCase(),
@@ -33,7 +25,8 @@ const CONFIG = {
   AI_CONFIDENCE_THRESHOLD: Number(process.env.AI_CONFIDENCE_THRESHOLD || 70),
   PAYOUT_SLA_HOURS: Number(process.env.PAYOUT_SLA_HOURS || 24),
   PAYOUT_SLA_HARD_HOURS: Number(process.env.PAYOUT_SLA_HARD_HOURS || 48),
-  CURRENCY: process.env.CURRENCY_SYMBOL || '৳',
+  CURRENCY_BDT: process.env.CURRENCY_SYMBOL || '৳',
+  CURRENCY_USD: '$',
   SESSION_TTL_MS: 6 * 60 * 60 * 1000,
   CACHE_TTL_MS: 60 * 1000,
   DB_TIMEOUT_MS: 8000,
@@ -45,87 +38,85 @@ const CONFIG = {
 };
 
 if (!CONFIG.BOT_TOKEN) {
-  console.error('[FATAL] BOT_TOKEN is not set. Copy .env.example to .env and fill it in.');
+  console.error('[FATAL] BOT_TOKEN is not set.');
   process.exit(1);
 }
 
-/* =====================================================================
- * 2. CENTRALIZED FIREBASE SCHEMA MAP
- *    Change names here to match production; nothing else needs editing.
- * ===================================================================== */
 const DB_SCHEMA_MAP = {
   rtdb: {
-    advertisers: 'users',                 // users/{TG_ID}
-    publishers: 'publishers_list',        // publishers_list/{PUB_ID}
-    publisherTgIdField: 'tg_id',          // orderByChild('tg_id')
-    campaigns: 'campaigns',               // campaigns/{CAMPAIGN_ID}
-    orders: 'orders',                     // orders/{ORDER_ID}
-    channels: 'channels',                 // channels/{CHANNEL_ID}
-    deposits: 'deposits',                 // deposits/{ID}
-    withdrawals: 'withdrawals',           // withdrawals/{ID}
+    advertisers: 'users',
+    advertisersList: 'adv_users_list',
+    publishers: 'publishers',
+    publishersList: 'publishers_list',
+    pubIdLookup: 'pub_id_lookup',
+    advIdLookup: 'adv_id_lookup',
+    platformSettings: 'platform_settings',
+    botConfig: 'bot_config',
   },
   firestore: {
+    ads: 'ads',
+    transactions: 'transactions',
+    channels: 'channels',
+    broadcastOrders: 'broadcast_orders',
+    payouts: 'payouts',
     adAudits: 'ad_audits',
     tickets: 'tickets',
     aiAuditLogs: 'ai_audit_logs',
     sessions: 'bot_sessions',
   },
   fields: {
-    // shared
     tgId: 'tg_id',
+    userId: 'userId',
+    publisherId: 'publisherId',
     name: 'name',
     status: 'status',
-    createdAt: 'created_at',
-    updatedAt: 'updated_at',
-    // wallet
+    createdAt: 'timestamp',
+    updatedAt: 'updatedAt',
+    date: 'date',
     balance: 'balance',
     escrow: 'escrow_balance',
-    // advertiser / campaign
-    advertiserId: 'advertiser_id',
+    adCode: 'adCode',
     campaignTitle: 'title',
-    budget: 'budget',
-    spent: 'spent',
-    rejectionReason: 'rejection_reason',
-    flaggedKeywords: 'flagged_keywords',
-    // publisher / channel
-    publisherId: 'publisher_id',
-    pubId: 'pub_id',
+    budget: 'amount',
+    rejectionReason: 'failReason',
+    flaggedKeywords: 'flaggedKeywords',
+    pubCode: 'publisherCode',
+    advCode: 'advertiserId',
+    channelCode: 'channelCode',
     channelUsername: 'username',
-    channelChatId: 'chat_id',
-    // orders
-    orderCampaignId: 'campaign_id',
-    targetViews: 'target_views',
-    deliveredViews: 'delivered_views',
-    terminationReason: 'termination_reason',
-    // money
+    channelChatId: 'chatId',
+    orderAdId: 'adId',
+    targetViews: 'targetViews',
+    deliveredViews: 'deliveredViews',
+    terminationReason: 'failReason',
     amount: 'amount',
-    method: 'method',
-    txId: 'tx_id',
-    // account
+    bdtAmount: 'bdtAmount',
+    method: 'gateway',
+    txId: 'referenceHash',
+    trxCode: 'trxCode',
+    payoutCode: 'payoutCode',
     accountStatus: 'account_status',
     banReason: 'ban_reason',
   },
   statusValues: {
-    campaignRejected: ['rejected', 'declined'],
-    campaignActive: ['active', 'running', 'approved'],
-    orderTerminated: ['terminated', 'cancelled', 'removed'],
-    pending: ['pending', 'processing', 'queued'],
+    campaignRejected: ['rejected', 'declined', 'failed', 'cancelled'],
+    campaignActive: ['active', 'running', 'approved', 'processing', 'broadcasting'],
+    orderTerminated: ['terminated', 'cancelled', 'removed', 'rejected', 'failed'],
+    pending: ['pending', 'processing', 'queued', 'in review'],
     completed: ['completed', 'paid', 'success', 'approved'],
-    failed: ['failed', 'rejected', 'declined'],
+    failed: ['failed', 'rejected', 'declined', 'cancelled'],
   },
 };
 const F = DB_SCHEMA_MAP.fields;
 const S = DB_SCHEMA_MAP.statusValues;
 
-/* =====================================================================
- * 3. SECURE LOGGER (masks tokens & keys)
- * ===================================================================== */
 const SECRET_PATTERNS = [
-  /\b\d{6,12}:[A-Za-z0-9_-]{30,}\b/g,                         // bot tokens
+  /\b\d{6,12}:[A-Za-z0-9_-]{30,}\b/g,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
   /"private_key"\s*:\s*"[^"]+"/g,
-  /AIza[0-9A-Za-z_-]{35}/g,                                    // Google API keys
+  /AIza[0-9A-Za-z_-]{35}/g,
 ];
+
 function scrub(input) {
   let s = typeof input === 'string' ? input : (() => {
     try { return input instanceof Error ? `${input.message}\n${input.stack || ''}` : JSON.stringify(input); }
@@ -136,15 +127,13 @@ function scrub(input) {
   if (CONFIG.WEBHOOK_SECRET) s = s.split(CONFIG.WEBHOOK_SECRET).join('[REDACTED_SECRET]');
   return s;
 }
+
 const log = {
   info: (...a) => console.log(new Date().toISOString(), '[INFO]', ...a.map(scrub)),
   warn: (...a) => console.warn(new Date().toISOString(), '[WARN]', ...a.map(scrub)),
   error: (...a) => console.error(new Date().toISOString(), '[ERROR]', ...a.map(scrub)),
 };
 
-/* =====================================================================
- * 4. FIREBASE INIT + RESILIENT WRAPPERS
- * ===================================================================== */
 function loadServiceAccount() {
   if (CONFIG.FIREBASE_SERVICE_ACCOUNT_JSON) return JSON.parse(CONFIG.FIREBASE_SERVICE_ACCOUNT_JSON);
   if (CONFIG.FIREBASE_SERVICE_ACCOUNT_PATH && fs.existsSync(CONFIG.FIREBASE_SERVICE_ACCOUNT_PATH)) {
@@ -152,6 +141,7 @@ function loadServiceAccount() {
   }
   return null;
 }
+
 let firebaseReady = false;
 try {
   const sa = loadServiceAccount();
@@ -163,6 +153,7 @@ try {
 } catch (e) {
   log.error('Firebase init failed:', e);
 }
+
 const rtdb = firebaseReady && CONFIG.FIREBASE_DATABASE_URL ? admin.database() : null;
 const firestore = firebaseReady ? admin.firestore() : null;
 const FieldValue = admin.firestore.FieldValue;
@@ -174,6 +165,7 @@ function withTimeout(promise, ms, label) {
     new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`Timeout after ${ms}ms: ${label}`)), ms); }),
   ]).finally(() => clearTimeout(t));
 }
+
 async function withRetry(fn, label, retries = CONFIG.DB_RETRIES) {
   let lastErr;
   for (let i = 0; i < retries; i++) {
@@ -202,24 +194,6 @@ const DB = {
     cacheSet(key, val);
     return val;
   },
-  async rtQuery(path, child, value, limit = 50) {
-    if (!rtdb) return {};
-    const key = `rtq:${path}:${child}:${value}`;
-    const c = cacheGet(key); if (c !== undefined) return c;
-    const run = async (v) => {
-      const snap = await withRetry(
-        () => rtdb.ref(path).orderByChild(child).equalTo(v).limitToLast(limit).once('value'),
-        `rtQuery ${path}.${child}`);
-      return snap.exists() ? snap.val() : null;
-    };
-    // tg_id may be stored as number or string in production — try both.
-    let val = await run(value);
-    if (!val && typeof value === 'number') val = await run(String(value));
-    if (!val && typeof value === 'string' && /^\d+$/.test(value)) val = await run(Number(value));
-    val = val || {};
-    cacheSet(key, val);
-    return val;
-  },
   async fsGet(col, id) {
     if (!firestore) return null;
     const doc = await withRetry(() => firestore.collection(col).doc(String(id)).get(), `fsGet ${col}/${id}`);
@@ -233,10 +207,15 @@ const DB = {
     if (!firestore) return { id: `local_${Date.now()}` };
     return withRetry(() => firestore.collection(col).add(data), `fsAdd ${col}`);
   },
-  async fsQuery(col, field, value, limit = 20) {
+  async fsQuery(col, field, value, limit = 100) {
     if (!firestore) return [];
+    const key = `fsq:${col}:${field}:${value}`;
+    const c = cacheGet(key);
+    if (c !== undefined) return c;
     const q = await withRetry(() => firestore.collection(col).where(field, '==', value).limit(limit).get(), `fsQuery ${col}`);
-    return q.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const rows = q.docs.map((d) => ({ id: d.id, ...d.data() }));
+    cacheSet(key, rows, 15000);
+    return rows;
   },
   async fsTransaction(fn) {
     if (!firestore) return fn(null);
@@ -244,16 +223,19 @@ const DB = {
   },
 };
 
-/* =====================================================================
- * 5. HTML HELPERS & UI CARDS
- * ===================================================================== */
 function escapeHtml(v) {
   if (v === null || v === undefined) return '';
   return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 const e = escapeHtml;
 function card(title, body) { return `<blockquote><b>${e(title)}</b>\n${body}</blockquote>`; }
-function money(n) { const x = Number(n || 0); return `${CONFIG.CURRENCY}${x.toLocaleString('en-US', { maximumFractionDigits: 2 })}`; }
+function money(n, sym = CONFIG.CURRENCY_BDT) {
+  const x = Number(n || 0);
+  return `${sym}${x.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+function moneyUsd(n) { return money(n, CONFIG.CURRENCY_USD); }
+function moneyBdt(n) { return money(n, CONFIG.CURRENCY_BDT); }
+function moneyByPortal(n, portal) { return portal === 'ADVERTISER' ? moneyUsd(n) : moneyBdt(n); }
 function toMs(ts) {
   if (!ts) return null;
   if (typeof ts === 'number') return ts < 1e12 ? ts * 1000 : ts;
@@ -262,7 +244,11 @@ function toMs(ts) {
   if (ts._seconds) return ts._seconds * 1000;
   return null;
 }
-function fmtTime(ts) { const ms = toMs(ts); return ms ? new Date(ms).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : 'unknown'; }
+function fmtTime(ts, fallbackDate) {
+  const ms = toMs(ts);
+  if (ms) return new Date(ms).toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+  return fallbackDate || 'unknown';
+}
 function hoursSince(ts) { const ms = toMs(ts); return ms ? (Date.now() - ms) / 3600000 : null; }
 function statusIcon(st) {
   const s = String(st || '').toLowerCase();
@@ -271,8 +257,13 @@ function statusIcon(st) {
   if (S.failed.includes(s) || S.campaignRejected.includes(s) || S.orderTerminated.includes(s)) return '❌';
   return '⚠️';
 }
-function entries(obj) { return obj ? Object.entries(obj).map(([id, v]) => ({ id, ...(v || {}) })) : []; }
-function newest(list) { return [...list].sort((a, b) => (toMs(b[F.createdAt]) || 0) - (toMs(a[F.createdAt]) || 0)); }
+function newest(list) {
+  return [...list].sort((a, b) => {
+    const tb = toMs(b.timestamp || b.created_at || b.verifiedAt || b.date) || 0;
+    const ta = toMs(a.timestamp || a.created_at || a.verifiedAt || a.date) || 0;
+    return tb - ta;
+  });
+}
 function lc(v) { return String(v || '').toLowerCase(); }
 function progressBar(done, total, width = 10) {
   const pct = total > 0 ? Math.min(1, done / total) : 0;
@@ -280,9 +271,6 @@ function progressBar(done, total, width = 10) {
   return `${'▰'.repeat(fill)}${'▱'.repeat(width - fill)} ${Math.round(pct * 100)}%`;
 }
 
-/* =====================================================================
- * 6. ANTI-FLOOD TOKEN BUCKET + SESSIONS
- * ===================================================================== */
 const buckets = new Map();
 function allowRequest(userId) {
   const now = Date.now();
@@ -300,7 +288,7 @@ function getSession(userId) {
   let s = sessions.get(userId);
   if (!s) {
     s = {
-      userId, portal: null, roles: null, mode: 'MENU', // MENU | AI | TICKET
+      userId, portal: null, roles: null, mode: 'MENU',
       activeTicketId: null, frustration: 0, lowConfCount: 0,
       ctx: { lastIntent: null, campaignId: null, orderId: null, channel: null, amount: null, method: null, turns: [] },
       lastSeen: Date.now(),
@@ -332,9 +320,8 @@ async function hydrateSession(userId) {
   return s;
 }
 
-// Admin-side routing state
-const adminReplyTarget = new Map();   // adminId -> ticketId (Direct Reply mode)
-const adminMsgToTicket = new Map();   // `${chatId}:${messageId}` -> ticketId (native reply)
+const adminReplyTarget = new Map();
+const adminMsgToTicket = new Map();
 
 setInterval(() => {
   const now = Date.now();
@@ -352,24 +339,85 @@ function isAdmin(userId) {
   return userId === CONFIG.BOT_OWNER_ID || CONFIG.AUTHORIZED_ADMIN_IDS.includes(userId);
 }
 
-/* =====================================================================
- * 7. ROLE DETECTION & DATA ACCESS LAYER
- * ===================================================================== */
-async function getAdvertiser(tgId) {
-  return DB.rtGet(`${DB_SCHEMA_MAP.rtdb.advertisers}/${tgId}`);
+function advDocId(tgId) {
+  const str = String(tgId);
+  return str.startsWith('TG_') ? str : `TG_${str}`;
 }
+function pubDocId(tgId) {
+  const str = String(tgId);
+  return str.startsWith('PUB_') ? str : `PUB_${str}`;
+}
+
+async function getAdvertiser(tgId) {
+  const R = DB_SCHEMA_MAP.rtdb;
+  const docKey = advDocId(tgId);
+  const [uNode, lNode] = await Promise.all([
+    DB.rtGet(`${R.advertisers}/${docKey}`).catch(() => null),
+    DB.rtGet(`${R.advertisersList}/${docKey}`).catch(() => null),
+  ]);
+  if (uNode || lNode) {
+    return {
+      docId: docKey,
+      advId: (uNode && uNode.advertiserId) || (lNode && lNode.advertiserId) || docKey,
+      ...(lNode || {}),
+      ...(uNode || {}),
+    };
+  }
+  const [rawU, rawL] = await Promise.all([
+    DB.rtGet(`${R.advertisers}/${tgId}`).catch(() => null),
+    DB.rtGet(`${R.advertisersList}/${tgId}`).catch(() => null),
+  ]);
+  if (rawU || rawL) {
+    return {
+      docId: String(tgId),
+      advId: (rawU && rawU.advertiserId) || (rawL && rawL.advertiserId) || String(tgId),
+      ...(rawL || {}),
+      ...(rawU || {}),
+    };
+  }
+  return null;
+}
+
 async function getPublisher(tgId, pubIdHint) {
   const R = DB_SCHEMA_MAP.rtdb;
+  let targetKey = pubDocId(tgId);
   if (pubIdHint) {
-    const p = await DB.rtGet(`${R.publishers}/${pubIdHint}`);
-    if (p) return { pubId: pubIdHint, ...p };
+    if (String(pubIdHint).startsWith('PUB-')) {
+      const mapped = await DB.rtGet(`${R.pubIdLookup}/${pubIdHint}`).catch(() => null);
+      if (mapped) targetKey = String(mapped);
+    } else if (String(pubIdHint).startsWith('PUB_')) {
+      targetKey = String(pubIdHint);
+    }
   }
-  const direct = await DB.rtGet(`${R.publishers}/${tgId}`);
-  if (direct) return { pubId: String(tgId), ...direct };
-  const found = await DB.rtQuery(R.publishers, R.publisherTgIdField, Number(tgId), 1);
-  const first = entries(found)[0];
-  return first ? { pubId: first.id, ...first } : null;
+  const [pNode, lNode] = await Promise.all([
+    DB.rtGet(`${R.publishers}/${targetKey}`).catch(() => null),
+    DB.rtGet(`${R.publishersList}/${targetKey}`).catch(() => null),
+  ]);
+  if (pNode || lNode) {
+    const pubCode = (pNode && pNode.publisherCode) || (lNode && lNode.publisherCode) || targetKey;
+    return {
+      docId: targetKey,
+      pubId: pubCode,
+      ...(lNode || {}),
+      ...(pNode || {}),
+    };
+  }
+  const [rawP, rawL] = await Promise.all([
+    DB.rtGet(`${R.publishers}/${tgId}`).catch(() => null),
+    DB.rtGet(`${R.publishersList}/${tgId}`).catch(() => null),
+  ]);
+  if (rawP || rawL) {
+    const pubCode = (rawP && rawP.publisherCode) || (rawL && rawL.publisherCode) || String(tgId);
+    return {
+      docId: String(tgId),
+      pubId: pubCode,
+      ...(rawL || {}),
+      ...(rawP || {}),
+    };
+  }
+  return null;
 }
+
 async function detectRoles(tgId) {
   const [adv, pub] = await Promise.all([
     getAdvertiser(tgId).catch((err) => { log.warn('adv lookup', err.message); return null; }),
@@ -378,19 +426,70 @@ async function detectRoles(tgId) {
   const role = adv && pub ? 'BOTH' : adv ? 'ADVERTISER' : pub ? 'PUBLISHER' : 'NONE';
   return { role, advertiser: adv, publisher: pub };
 }
+
 function wallet(rec) {
-  return { available: Number(rec?.[F.balance] || 0), escrow: Number(rec?.[F.escrow] || 0) };
+  if (!rec) return { available: 0, escrow: 0, totalEarnings: 0, pendingEarnings: 0 };
+  const w = rec.wallet;
+  if (typeof w === 'number') {
+    return { available: Number(w || 0), escrow: Number(rec[F.escrow] || 0), totalEarnings: 0, pendingEarnings: 0 };
+  }
+  if (w && typeof w === 'object') {
+    return {
+      available: Number(w.balance !== undefined ? w.balance : (rec[F.balance] || 0)),
+      escrow: Number(w.escrow !== undefined ? w.escrow : (w.escrow_balance !== undefined ? w.escrow_balance : (w.pendingEarnings || rec[F.escrow] || 0))),
+      totalEarnings: Number(w.totalEarnings || 0),
+      pendingEarnings: Number(w.pendingEarnings || 0),
+    };
+  }
+  return {
+    available: Number(rec[F.balance] || 0),
+    escrow: Number(rec[F.escrow] || 0),
+    totalEarnings: Number(rec.totalEarnings || 0),
+    pendingEarnings: Number(rec.pendingEarnings || 0),
+  };
 }
-async function listByOwner(path, ownerField, ownerId) {
-  return newest(entries(await DB.rtQuery(path, ownerField, ownerId)));
+
+async function getCampaigns(tgId, advDocKey) {
+  const key = advDocKey || advDocId(tgId);
+  const rows = await DB.fsQuery(DB_SCHEMA_MAP.firestore.ads, F.userId, key);
+  return newest(rows);
 }
-async function getCampaigns(tgId) { return listByOwner(DB_SCHEMA_MAP.rtdb.campaigns, F.advertiserId, Number(tgId)); }
-async function getDeposits(tgId) { return listByOwner(DB_SCHEMA_MAP.rtdb.deposits, F.tgId, Number(tgId)); }
-async function getWithdrawals(tgId) { return listByOwner(DB_SCHEMA_MAP.rtdb.withdrawals, F.tgId, Number(tgId)); }
-async function getChannels(pubId) { return listByOwner(DB_SCHEMA_MAP.rtdb.channels, F.publisherId, pubId); }
-async function getOrdersForPublisher(pubId) { return listByOwner(DB_SCHEMA_MAP.rtdb.orders, F.publisherId, pubId); }
-async function getCampaign(id) { const c = await DB.rtGet(`${DB_SCHEMA_MAP.rtdb.campaigns}/${id}`); return c ? { id, ...c } : null; }
-async function getOrder(id) { const o = await DB.rtGet(`${DB_SCHEMA_MAP.rtdb.orders}/${id}`); return o ? { id, ...o } : null; }
+
+async function getTransactions(tgId, advDocKey) {
+  const key = advDocKey || advDocId(tgId);
+  const rows = await DB.fsQuery(DB_SCHEMA_MAP.firestore.transactions, F.userId, key);
+  return newest(rows);
+}
+
+async function getDeposits(tgId, advDocKey) {
+  const all = await getTransactions(tgId, advDocKey);
+  return all.filter((tx) => lc(tx.type).includes('deposit'));
+}
+
+async function getChannels(pubDocKey) {
+  if (!pubDocKey) return [];
+  const rows = await DB.fsQuery(DB_SCHEMA_MAP.firestore.channels, F.publisherId, pubDocKey);
+  return newest(rows);
+}
+
+async function getOrdersForPublisher(pubDocKey) {
+  if (!pubDocKey) return [];
+  const rows = await DB.fsQuery(DB_SCHEMA_MAP.firestore.broadcastOrders, F.publisherId, pubDocKey);
+  return newest(rows);
+}
+
+async function getWithdrawals(pubDocKey) {
+  if (!pubDocKey) return [];
+  const rows = await DB.fsQuery(DB_SCHEMA_MAP.firestore.payouts, F.publisherId, pubDocKey);
+  return newest(rows);
+}
+
+async function getBroadcastsForAd(adId) {
+  if (!adId) return [];
+  const rows = await DB.fsQuery(DB_SCHEMA_MAP.firestore.broadcastOrders, F.orderAdId, String(adId));
+  return newest(rows);
+}
+
 async function getAdAudit(campaignId) {
   const direct = await DB.fsGet(DB_SCHEMA_MAP.firestore.adAudits, campaignId).catch(() => null);
   if (direct) return direct;
@@ -398,15 +497,91 @@ async function getAdAudit(campaignId) {
   return q[0] || null;
 }
 
-/* =====================================================================
- * 8. LIVE TELEGRAM CHANNEL HEALTH
- * ===================================================================== */
 let BOT_ID = null;
-const REQUIRED_ADMIN_RIGHTS = ['can_post_messages', 'can_edit_messages', 'can_delete_messages'];
+const REQUIRED_ADMIN_RIGHTS = ['can_post_messages', 'can_delete_messages'];
+
+async function getPublisherBotToken() {
+  const cached = cacheGet('pub_bot_token');
+  if (cached !== undefined) return cached;
+  const paths = [
+    `${DB_SCHEMA_MAP.rtdb.platformSettings}/botToken`,
+    `${DB_SCHEMA_MAP.rtdb.platformSettings}/telegramBotToken`,
+    `${DB_SCHEMA_MAP.rtdb.botConfig}/token`,
+  ];
+  for (const p of paths) {
+    try {
+      const val = await DB.rtGet(p);
+      if (val && String(val).includes(':')) {
+        const clean = String(val).trim();
+        cacheSet('pub_bot_token', clean, 5 * 60 * 1000);
+        return clean;
+      }
+    } catch (e) {}
+  }
+  cacheSet('pub_bot_token', null, 60 * 1000);
+  return null;
+}
+
+async function getPublisherBotId(pubToken) {
+  if (!pubToken) return null;
+  const cached = cacheGet('pub_bot_id');
+  if (cached) return cached;
+  try {
+    const resp = await withTimeout(fetch(`https://api.telegram.org/bot${pubToken}/getMe`), 6000, 'pubBot getMe');
+    const data = await resp.json();
+    if (data && data.ok && data.result && data.result.id) {
+      cacheSet('pub_bot_id', data.result.id, 10 * 60 * 1000);
+      return data.result.id;
+    }
+  } catch (e) {}
+  return null;
+}
+
 async function checkChannelHealth(channel) {
   const chatRef = channel[F.channelChatId] || (channel[F.channelUsername] ? `@${String(channel[F.channelUsername]).replace(/^@/, '')}` : null);
-  const out = { chatRef, reachable: false, isAdmin: false, missingRights: [], members: null, error: null };
-  if (!chatRef) { out.error = 'No chat_id or username stored'; return out; }
+  const out = { chatRef, reachable: false, isAdmin: false, missingRights: [], members: channel.membersCount || null, error: null };
+  if (!chatRef) { out.error = 'No chatId or username stored'; return out; }
+
+  const pubToken = await getPublisherBotToken();
+  const pubBotId = pubToken ? await getPublisherBotId(pubToken) : null;
+
+  if (pubToken && pubBotId) {
+    try {
+      const mResp = await withTimeout(
+        fetch(`https://api.telegram.org/bot${pubToken}/getChatMember?chat_id=${encodeURIComponent(chatRef)}&user_id=${encodeURIComponent(pubBotId)}`),
+        6000,
+        'pubBot getChatMember'
+      );
+      const mData = await mResp.json();
+      if (mData && mData.ok && mData.result) {
+        const member = mData.result;
+        out.reachable = true;
+        out.isAdmin = ['administrator', 'creator'].includes(member.status);
+        if (member.status === 'administrator') {
+          out.missingRights = REQUIRED_ADMIN_RIGHTS.filter((r) => member[r] === false);
+        } else if (!out.isAdmin) {
+          out.missingRights = [...REQUIRED_ADMIN_RIGHTS];
+        }
+      } else {
+        out.error = mData?.description || 'Bot check failed';
+      }
+    } catch (err) {
+      out.error = err.message;
+    }
+    try {
+      const cResp = await withTimeout(
+        fetch(`https://api.telegram.org/bot${pubToken}/getChatMemberCount?chat_id=${encodeURIComponent(chatRef)}`),
+        6000,
+        'pubBot getChatMemberCount'
+      );
+      const cData = await cResp.json();
+      if (cData && cData.ok && typeof cData.result === 'number') {
+        out.members = cData.result;
+      }
+    } catch (err) {}
+    return out;
+  }
+
   try {
     const member = await withTimeout(bot.getChatMember(chatRef, BOT_ID), 6000, 'getChatMember');
     out.reachable = true;
@@ -416,86 +591,167 @@ async function checkChannelHealth(channel) {
     } else if (!out.isAdmin) {
       out.missingRights = [...REQUIRED_ADMIN_RIGHTS];
     }
-  } catch (err) { out.error = err.response?.body?.description || err.message; }
+  } catch (err) {
+    if (channel.botHasAdmin === true) {
+      out.reachable = true;
+      out.isAdmin = true;
+    } else {
+      out.error = err.response?.body?.description || err.message;
+    }
+  }
   try { out.members = await withTimeout(bot.getChatMemberCount(chatRef), 6000, 'getChatMemberCount'); }
-  catch (err) { if (!out.error) out.error = err.response?.body?.description || err.message; }
+  catch (err) {}
   return out;
 }
+
 function healthLine(ch, h) {
-  const name = ch[F.channelUsername] ? `@${String(ch[F.channelUsername]).replace(/^@/, '')}` : (ch[F.name] || ch.id);
+  const label = ch[F.channelUsername] && !/^-?\d+$/.test(String(ch[F.channelUsername]))
+    ? `@${String(ch[F.channelUsername]).replace(/^@/, '')}`
+    : (ch[F.name] || ch[F.channelCode] || ch.id);
   const status = !h.reachable ? '❌ Unreachable' : !h.isAdmin ? '❌ Bot is NOT admin' : h.missingRights.length ? '⚠️ Missing rights' : '✅ Healthy';
-  let s = `• <b>${e(name)}</b> — ${status}`;
-  if (h.members !== null) s += `\n   👥 ${e(h.members.toLocaleString())} subscribers`;
+  let s = `• <b>${e(label)}</b>${ch[F.channelCode] ? ` (<code>${e(ch[F.channelCode])}</code>)` : ''} — ${status}`;
+  if (h.members !== null) s += `\n   👥 ${e(Number(h.members).toLocaleString())} members`;
   if (h.missingRights.length) s += `\n   🔒 Missing: <code>${e(h.missingRights.join(', '))}</code>`;
   if (h.error) s += `\n   ⚠️ <i>${e(h.error)}</i>`;
   return s;
 }
 
-/* =====================================================================
- * 9. KEYBOARDS
- * ===================================================================== */
+function webAppOrUrlButton(text, url, style) {
+  if (/^https?:\/\/t\.me\//i.test(url)) {
+    return { text, url, style };
+  }
+  return { text, web_app: { url }, style };
+}
+
 const KB = {
-  roleChooser: () => ({ inline_keyboard: [[{ text: '📢 Advertiser Portal', callback_data: 'portal:ADVERTISER' }, { text: '📻 Publisher Portal', callback_data: 'portal:PUBLISHER' }]] }),
-  register: () => ({ inline_keyboard: [
-    [{ text: '📢 Register as Advertiser', web_app: { url: CONFIG.ADVERTISER_WEBAPP_URL } }],
-    [{ text: '📻 Register as Publisher', web_app: { url: CONFIG.PUBLISHER_WEBAPP_URL } }],
-    [{ text: '🔄 I have registered — Check again', callback_data: 'nav:start' }],
-  ] }),
-  advertiser: (dual) => ({ inline_keyboard: [
-    [{ text: '💰 Wallet', callback_data: 'adv:wallet' }, { text: '📢 Campaigns', callback_data: 'adv:campaigns' }],
-    [{ text: '❌ Why Was My Ad Rejected?', callback_data: 'adv:rejected' }],
-    [{ text: '🧾 Deposits & Ledger', callback_data: 'adv:deposits' }, { text: '📜 Rules', callback_data: 'adv:rules' }],
-    [{ text: '🤖 Ask SR-Brain AI / Support', callback_data: 'ai:start' }],
-    ...(dual ? [[{ text: '🔁 Switch to 📻 Publisher Portal', callback_data: 'portal:PUBLISHER' }]] : []),
-  ] }),
-  publisher: (dual) => ({ inline_keyboard: [
-    [{ text: '💰 Wallet', callback_data: 'pub:wallet' }, { text: '📡 Channel Health', callback_data: 'pub:channels' }],
-    [{ text: '📊 Live Orders', callback_data: 'pub:orders' }, { text: '❌ Why Was My Post Terminated?', callback_data: 'pub:terminated' }],
-    [{ text: '💸 Withdrawals', callback_data: 'pub:withdrawals' }, { text: '📜 Rules', callback_data: 'pub:rules' }],
-    [{ text: '🤖 Ask SR-Brain AI / Support', callback_data: 'ai:start' }],
-    ...(dual ? [[{ text: '🔁 Switch to 📢 Advertiser Portal', callback_data: 'portal:ADVERTISER' }]] : []),
-  ] }),
-  back: () => ({ inline_keyboard: [[{ text: '🔙 Back to Portal', callback_data: 'nav:portal' }]] }),
-  ai: () => ({ inline_keyboard: [[{ text: '🎫 Talk to a Human Agent', callback_data: 'ai:escalate' }], [{ text: '🔙 Back to Portal', callback_data: 'nav:portal' }]] }),
-  ticketAdmin: (tid) => ({ inline_keyboard: [
-    [{ text: '🙋 Claim Ticket', callback_data: `tk:claim:${tid}` }, { text: '✍️ Direct Reply', callback_data: `tk:reply:${tid}` }],
-    [{ text: '✅ Mark Resolved', callback_data: `tk:resolve:${tid}` }],
-  ] }),
+  roleChooser: () => ({
+    inline_keyboard: [
+      [
+        { text: '📢 Advertiser Portal', callback_data: 'portal:ADVERTISER', style: 'primary' },
+        { text: '📻 Publisher Portal', callback_data: 'portal:PUBLISHER', style: 'success' },
+      ],
+    ],
+  }),
+  register: () => ({
+    inline_keyboard: [
+      [webAppOrUrlButton('📢 Register as Advertiser', CONFIG.ADVERTISER_WEBAPP_URL, 'primary')],
+      [webAppOrUrlButton('📻 Register as Publisher', CONFIG.PUBLISHER_WEBAPP_URL, 'success')],
+      [{ text: '🔄 I have registered — Check again', callback_data: 'nav:start', style: 'primary' }],
+    ],
+  }),
+  advertiser: (dual) => ({
+    inline_keyboard: [
+      [
+        { text: '💰 Wallet', callback_data: 'adv:wallet', style: 'success' },
+        { text: '📢 Campaigns', callback_data: 'adv:campaigns', style: 'primary' },
+      ],
+      [{ text: '❌ Why Was My Ad Rejected?', callback_data: 'adv:rejected', style: 'danger' }],
+      [
+        { text: '🧾 Deposits & Ledger', callback_data: 'adv:deposits', style: 'primary' },
+        { text: '📜 Rules', callback_data: 'adv:rules', style: 'primary' },
+      ],
+      [{ text: '🤖 Ask SR-Brain AI / Support', callback_data: 'ai:start', style: 'success' }],
+      ...(dual ? [[{ text: '🔁 Switch to 📻 Publisher Portal', callback_data: 'portal:PUBLISHER', style: 'success' }]] : []),
+    ],
+  }),
+  publisher: (dual) => ({
+    inline_keyboard: [
+      [
+        { text: '💰 Wallet', callback_data: 'pub:wallet', style: 'success' },
+        { text: '📡 Channel Health', callback_data: 'pub:channels', style: 'primary' },
+      ],
+      [
+        { text: '📊 Live Orders', callback_data: 'pub:orders', style: 'primary' },
+        { text: '❌ Post Terminated?', callback_data: 'pub:terminated', style: 'danger' },
+      ],
+      [
+        { text: '💸 Withdrawals', callback_data: 'pub:withdrawals', style: 'success' },
+        { text: '📜 Rules', callback_data: 'pub:rules', style: 'primary' },
+      ],
+      [{ text: '🤖 Ask SR-Brain AI / Support', callback_data: 'ai:start', style: 'success' }],
+      ...(dual ? [[{ text: '🔁 Switch to 📢 Advertiser Portal', callback_data: 'portal:ADVERTISER', style: 'primary' }]] : []),
+    ],
+  }),
+  back: () => ({
+    inline_keyboard: [
+      [{ text: '🔙 Back to Portal', callback_data: 'nav:portal', style: 'primary' }],
+    ],
+  }),
+  ai: () => ({
+    inline_keyboard: [
+      [{ text: '🎫 Talk to a Human Agent', callback_data: 'ai:escalate', style: 'success' }],
+      [{ text: '🔙 Back to Portal', callback_data: 'nav:portal', style: 'danger' }],
+    ],
+  }),
+  ticketAdmin: (tid) => ({
+    inline_keyboard: [
+      [
+        { text: '🙋 Claim Ticket', callback_data: `tk:claim:${tid}`, style: 'primary' },
+        { text: '✍️ Direct Reply', callback_data: `tk:reply:${tid}`, style: 'primary' },
+      ],
+      [{ text: '✅ Mark Resolved', callback_data: `tk:resolve:${tid}`, style: 'success' }],
+    ],
+  }),
 };
 
-/* =====================================================================
- * 10. SEND HELPERS
- * ===================================================================== */
+function stripKbStyles(kb) {
+  if (!kb || !Array.isArray(kb.inline_keyboard)) return kb;
+  return {
+    ...kb,
+    inline_keyboard: kb.inline_keyboard.map((row) =>
+      row.map((btn) => {
+        const copy = { ...btn };
+        delete copy.style;
+        return copy;
+      })
+    ),
+  };
+}
+
 async function send(chatId, text, kb, extra = {}) {
   try {
     return await bot.sendMessage(chatId, text, { parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: kb, ...extra });
   } catch (err) {
-    log.error('sendMessage failed:', err.response?.body?.description || err.message);
-    try { return await bot.sendMessage(chatId, text.replace(/<[^>]+>/g, ''), { reply_markup: kb }); } catch { return null; }
+    const desc = err.response?.body?.description || err.message || '';
+    if (kb && /style|BUTTON|reply_markup/i.test(desc)) {
+      try {
+        return await bot.sendMessage(chatId, text, { parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: stripKbStyles(kb), ...extra });
+      } catch {}
+    }
+    log.error('sendMessage failed:', desc);
+    try { return await bot.sendMessage(chatId, text.replace(/<[^>]+>/g, ''), { reply_markup: stripKbStyles(kb) }); } catch { return null; }
   }
 }
+
 async function editOrSend(q, text, kb) {
   try {
     return await bot.editMessageText(text, { chat_id: q.message.chat.id, message_id: q.message.message_id, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: kb });
   } catch (err) {
     const d = err.response?.body?.description || '';
     if (d.includes('message is not modified')) return null;
+    if (kb && /style|BUTTON|reply_markup/i.test(d)) {
+      try {
+        return await bot.editMessageText(text, { chat_id: q.message.chat.id, message_id: q.message.message_id, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: stripKbStyles(kb) });
+      } catch {}
+    }
     return send(q.message.chat.id, text, kb);
   }
 }
+
 function ticketBanner(s) {
   return s.activeTicketId
     ? card('🎫 Live Ticket Open', `Active Ticket <code>#${e(s.activeTicketId)}</code> is locked &amp; open — any text or media you send goes directly to your Support Agent.`) + '\n\n'
     : '';
 }
 
-/* =====================================================================
- * 11. /start & PORTALS
- * ===================================================================== */
 async function handleStart(chatId, user, q) {
   const s = await hydrateSession(user.id);
-  cacheDel(`rt:${DB_SCHEMA_MAP.rtdb.advertisers}/${user.id}`);
-  cacheDel(`rtq:${DB_SCHEMA_MAP.rtdb.publishers}`);
+  const advKey = advDocId(user.id);
+  const pubKey = pubDocId(user.id);
+  cacheDel(`rt:${DB_SCHEMA_MAP.rtdb.advertisers}/${advKey}`);
+  cacheDel(`rt:${DB_SCHEMA_MAP.rtdb.advertisersList}/${advKey}`);
+  cacheDel(`rt:${DB_SCHEMA_MAP.rtdb.publishers}/${pubKey}`);
+  cacheDel(`rt:${DB_SCHEMA_MAP.rtdb.publishersList}/${pubKey}`);
   const r = await detectRoles(user.id);
   s.roles = r;
   const hello = `👋 Hello <b>${e(user.first_name || 'there')}</b>, welcome to <b>SR AdNet Support</b>.`;
@@ -527,111 +783,152 @@ async function showPortal(chatId, s, user, q, prefix = '') {
   let text, kb;
   if (s.portal === 'ADVERTISER') {
     const w = wallet(s.roles.advertiser);
-    text = ticketBanner(s) + card('📢 Advertiser Portal', `${prefix}💰 Available: <b>${e(money(w.available))}</b>\n🔒 Escrow: <b>${e(money(w.escrow))}</b>\n\nSelect an option below.`);
+    const advCode = s.roles.advertiser?.advId || s.roles.advertiser?.advertiserId || advDocId(user.id);
+    text = ticketBanner(s) + card('📢 Advertiser Portal', `${prefix}🆔 Advertiser ID: <code>${e(advCode)}</code>\n💰 Available: <b>${e(moneyUsd(w.available))}</b>\n🔒 Escrow: <b>${e(moneyUsd(w.escrow))}</b>\n\nSelect an option below.`);
     kb = KB.advertiser(dual);
   } else {
     const w = wallet(s.roles.publisher);
-    text = ticketBanner(s) + card('📻 Publisher Portal', `${prefix}🆔 Publisher ID: <code>${e(s.roles.publisher?.pubId)}</code>\n💰 Available: <b>${e(money(w.available))}</b>\n🔒 Escrow: <b>${e(money(w.escrow))}</b>\n\nSelect an option below.`);
+    const pubCode = s.roles.publisher?.pubId || s.roles.publisher?.publisherCode || pubDocId(user.id);
+    text = ticketBanner(s) + card('📻 Publisher Portal', `${prefix}🆔 Publisher ID: <code>${e(pubCode)}</code>\n💰 Available: <b>${e(moneyBdt(w.available))}</b>\n⏳ Pending: <b>${e(moneyBdt(w.pendingEarnings || w.escrow))}</b>\n\nSelect an option below.`);
     kb = KB.publisher(dual);
   }
   await persistSession(s);
   return q ? editOrSend(q, text, kb) : send(chatId, text, kb);
 }
 
-/* ---------- Advertiser screens ---------- */
-async function advWallet(tgId) {
-  cacheDel(`rt:${DB_SCHEMA_MAP.rtdb.advertisers}/${tgId}`);
-  const adv = await getAdvertiser(tgId);
+async function advWallet(s) {
+  const key = s.roles?.advertiser?.docId || advDocId(s.userId);
+  cacheDel(`rt:${DB_SCHEMA_MAP.rtdb.advertisers}/${key}`);
+  const adv = await getAdvertiser(s.userId);
   const w = wallet(adv);
-  return card('💰 Advertiser Wallet (Live)', `✅ Available: <b>${e(money(w.available))}</b>\n🔒 In Escrow: <b>${e(money(w.escrow))}</b>\n📊 Total: <b>${e(money(w.available + w.escrow))}</b>\n\n<i>Escrow holds budget reserved for running campaigns. Unused escrow returns to Available when a campaign ends.</i>`);
+  const camps = await getCampaigns(s.userId, key);
+  const activeBudget = camps
+    .filter((c) => ['in review', 'processing', 'active'].includes(lc(c[F.status])))
+    .reduce((sum, c) => sum + Number(c[F.amount] || 0), 0);
+  const escrowShown = w.escrow > 0 ? w.escrow : activeBudget;
+  return card('💰 Advertiser Wallet (Live)', `✅ Available: <b>${e(moneyUsd(w.available))}</b>\n🔒 Running / Review Ads: <b>${e(moneyUsd(escrowShown))}</b>\n\n<i>Wallet balance is held in USD ($) and used for launching Telegram ad campaigns.</i>`);
 }
-async function advCampaigns(tgId) {
-  const list = (await getCampaigns(tgId)).slice(0, CONFIG.MAX_LIST_ITEMS);
+
+async function advCampaigns(s) {
+  const key = s.roles?.advertiser?.docId || advDocId(s.userId);
+  const list = (await getCampaigns(s.userId, key)).slice(0, CONFIG.MAX_LIST_ITEMS);
   if (!list.length) return card('📢 Your Campaigns', 'You have no campaigns yet.');
-  const lines = list.map((c) => `${statusIcon(c[F.status])} <code>#${e(c.id)}</code> ${e(c[F.campaignTitle] || 'Untitled')}\n   Status: <b>${e(c[F.status] || 'unknown')}</b> · Spent ${e(money(c[F.spent]))} / ${e(money(c[F.budget]))}`);
+  const lines = list.map((c) => {
+    const code = c[F.adCode] || c.id;
+    const goal = c.packageType === 'days'
+      ? `${c.packageValue || 1} Days`
+      : `${Number(c.deliveredCount || 0).toLocaleString()} / ${Number(c.packageValue || 0).toLocaleString()} views`;
+    const price = c.isFreeReferralAd ? 'FREE' : moneyUsd(c[F.amount] || 0);
+    return `${statusIcon(c[F.status])} <code>${e(code)}</code> · <b>${e(c[F.campaignTitle] || 'Untitled')}</b>\n   Status: <b>${e(c[F.status] || 'IN REVIEW')}</b> · ${e(price)} · ${e(goal)}`;
+  });
   return card('📢 Your Campaigns', lines.join('\n'));
 }
-async function advRejected(tgId, campaignId) {
-  let list = await getCampaigns(tgId);
-  let target = campaignId ? list.find((c) => String(c.id) === String(campaignId)) : list.find((c) => S.campaignRejected.includes(lc(c[F.status])));
-  if (!target) return card('✅ No Rejected Ads', campaignId ? `Campaign <code>#${e(campaignId)}</code> wasn't found on your account.` : 'None of your recent campaigns are rejected.');
+
+async function advRejected(s, campaignId) {
+  const key = s.roles?.advertiser?.docId || advDocId(s.userId);
+  const list = await getCampaigns(s.userId, key);
+  const target = campaignId
+    ? list.find((c) => lc(c.id) === lc(campaignId) || lc(c[F.adCode]) === lc(campaignId))
+    : list.find((c) => S.campaignRejected.includes(lc(c[F.status])));
+  if (!target) return card('✅ No Rejected Ads', campaignId ? `Campaign <code>${e(campaignId)}</code> wasn't found on your account.` : 'None of your recent campaigns are rejected.');
   return renderRejectionAudit(target, await getAdAudit(target.id));
 }
+
 function renderRejectionAudit(c, audit) {
-  const reason = audit?.reason || audit?.rejection_reason || c[F.rejectionReason] || 'No reason was recorded by the reviewer.';
-  const kw = audit?.flagged_keywords || c[F.flaggedKeywords] || [];
+  const code = c[F.adCode] || c.id;
+  const reason = audit?.reason || audit?.rejection_reason || c[F.rejectionReason] || c.rejectionReason || c.rejection_reason || 'No reason was recorded by the reviewer.';
+  const kw = audit?.flagged_keywords || c[F.flaggedKeywords] || c.flagged_keywords || [];
   const kwList = Array.isArray(kw) ? kw : Object.values(kw || {});
   const reviewer = audit?.reviewed_by ? `\n👮 Reviewed by: ${e(audit.reviewed_by)}` : '';
-  const when = audit?.created_at || c[F.updatedAt];
-  return card(`❌ Rejection Audit — #${c.id}`,
-    `📌 Campaign: <b>${e(c[F.campaignTitle] || 'Untitled')}</b>\n🕒 Reviewed: ${e(fmtTime(when))}${reviewer}\n\n<b>Reason:</b> ${e(reason)}` +
+  const when = audit?.created_at || c[F.updatedAt] || c[F.createdAt];
+  return card(`❌ Rejection Audit — ${code}`,
+    `📌 Campaign: <b>${e(c[F.campaignTitle] || 'Untitled')}</b>\n🕒 Date: ${e(fmtTime(when, c.date))}${reviewer}\n\n<b>Reason:</b> ${e(reason)}` +
     (kwList.length ? `\n<b>Flagged words:</b> ${kwList.map((k) => `<code>${e(k)}</code>`).join(', ')}` : '') +
     `\n\n<b>How to fix:</b>\n1. Remove or rephrase the flagged content.\n2. Check the Advertiser Rules.\n3. Resubmit the campaign from the Advertiser app.`);
 }
-async function advDeposits(tgId) {
-  const list = (await getDeposits(tgId)).slice(0, CONFIG.MAX_LIST_ITEMS);
-  if (!list.length) return card('🧾 Deposits & Ledger', 'No deposits found.');
-  return card('🧾 Deposits & Ledger', list.map((d) =>
-    `${statusIcon(d[F.status])} ${e(money(d[F.amount]))} via <b>${e(d[F.method] || '—')}</b> · ${e(d[F.status] || 'unknown')}\n   TX: <code>${e(d[F.txId] || '—')}</code> · ${e(fmtTime(d[F.createdAt]))}`).join('\n'));
-}
-const ADV_RULES = card('📜 Advertiser Rules & Compliance',
-  '1. No adult, gambling, scam, or illegal content.\n2. No misleading claims or fake guarantees ("100% profit", "double money").\n3. Links must be working and match the ad text.\n4. No hate speech or political attack ads.\n5. Budget is held in escrow and released as views are delivered.\n6. Rejected ads can be edited and resubmitted.');
 
-/* ---------- Publisher screens ---------- */
-async function pubWallet(s) {
-  const pub = await getPublisher(s.userId, s.roles?.publisher?.pubId);
-  const w = wallet(pub);
-  return card('💰 Publisher Wallet (Live)', `✅ Withdrawable: <b>${e(money(w.available))}</b>\n🔒 In Escrow: <b>${e(money(w.escrow))}</b>\n\n<i>Earnings move from Escrow to Withdrawable after an order is verified complete.</i>`);
-}
-async function pubChannels(s) {
-  const chs = (await getChannels(s.roles?.publisher?.pubId)).slice(0, CONFIG.MAX_LIST_ITEMS);
-  if (!chs.length) return card('📡 Channel Health', 'No connected channels found.');
-  const results = await Promise.all(chs.map(async (c) => healthLine(c, await checkChannelHealth(c))));
-  return card('📡 Connected Channels — Live Health', results.join('\n\n'));
-}
-async function pubOrders(s) {
-  const list = (await getOrdersForPublisher(s.roles?.publisher?.pubId)).slice(0, CONFIG.MAX_LIST_ITEMS);
-  if (!list.length) return card('📊 Broadcast Orders', 'No orders found.');
-  return card('📊 Live Broadcast Orders', list.map((o) => {
-    const done = Number(o[F.deliveredViews] || 0), total = Number(o[F.targetViews] || 0);
-    return `${statusIcon(o[F.status])} <code>#${e(o.id)}</code> · ${e(o[F.status] || 'unknown')}\n   ${e(progressBar(done, total))} (${e(done)}/${e(total)} views)`;
+async function advDeposits(s) {
+  const key = s.roles?.advertiser?.docId || advDocId(s.userId);
+  const list = (await getDeposits(s.userId, key)).slice(0, CONFIG.MAX_LIST_ITEMS);
+  if (!list.length) return card('🧾 Deposits & Ledger', 'No deposits found.');
+  return card('🧾 Deposits & Ledger', list.map((d) => {
+    const code = d[F.trxCode] || d.id;
+    const bdtInfo = d[F.bdtAmount] ? ` (${moneyBdt(d[F.bdtAmount])})` : '';
+    return `${statusIcon(d[F.status])} <code>${e(code)}</code> · ${e(moneyUsd(d[F.amount]))}${e(bdtInfo)} via <b>${e(d[F.method] || '—')}</b> · ${e(d[F.status] || 'Pending')}\n   Ref: <code>${e(d[F.txId] || '—')}</code> · ${e(fmtTime(d[F.createdAt], d.date))}`;
   }).join('\n'));
 }
+
+const ADV_RULES = card('📜 Advertiser Rules & Compliance',
+  '1. No adult, gambling, scam, or illegal content.\n2. No misleading claims or fake guarantees ("100% profit", "double money").\n3. Links must be working and match the ad text.\n4. Custom banner images must be exactly 640×360 px.\n5. Wallet balance is deducted when submitting an ad for review.\n6. Rejected ads are refunded and can be edited & resubmitted.');
+
+async function pubWallet(s) {
+  const pubKey = s.roles?.publisher?.docId || pubDocId(s.userId);
+  cacheDel(`rt:${DB_SCHEMA_MAP.rtdb.publishers}/${pubKey}`);
+  const pub = await getPublisher(s.userId, s.roles?.publisher?.pubId);
+  const w = wallet(pub);
+  return card('💰 Publisher Wallet (Live)', `✅ Withdrawable: <b>${e(moneyBdt(w.available))}</b>\n⏳ Pending Clearance: <b>${e(moneyBdt(w.pendingEarnings || w.escrow))}</b>\n📈 Lifetime Earned: <b>${e(moneyBdt(w.totalEarnings))}</b>\n\n<i>Rewards credit automatically once a broadcast campaign completes.</i>`);
+}
+
+async function pubChannels(s) {
+  const pubKey = s.roles?.publisher?.docId || pubDocId(s.userId);
+  const chs = (await getChannels(pubKey)).slice(0, CONFIG.MAX_LIST_ITEMS);
+  if (!chs.length) return card('📡 Channel Health', 'No connected channels or groups found.');
+  const results = await Promise.all(chs.map(async (c) => healthLine(c, await checkChannelHealth(c))));
+  return card('📡 Connected Properties — Live Health', results.join('\n\n'));
+}
+
+async function pubOrders(s) {
+  const pubKey = s.roles?.publisher?.docId || pubDocId(s.userId);
+  const list = (await getOrdersForPublisher(pubKey)).slice(0, CONFIG.MAX_LIST_ITEMS);
+  if (!list.length) return card('📊 Broadcast Orders', 'No broadcast orders found.');
+  return card('📊 Live Broadcast Orders', list.map((o) => {
+    const code = o[F.adCode] || o.id;
+    const done = Number(o[F.deliveredViews] || 0);
+    const total = Number(o[F.targetViews] || 0);
+    const progress = total > 0 ? `${progressBar(done, total)} (${done}/${total} views)` : `Day ${o.currentCycleDay || 1} · Reward ${moneyBdt(o.estReward || 0)}`;
+    return `${statusIcon(o[F.status])} <code>${e(code)}</code> · <b>${e(o.channelName || 'Channel')}</b> (${e(o[F.status] || 'Broadcasting')})\n   ${e(progress)}`;
+  }).join('\n'));
+}
+
 async function pubTerminated(s, orderId) {
-  const list = await getOrdersForPublisher(s.roles?.publisher?.pubId);
-  const o = orderId ? list.find((x) => String(x.id) === String(orderId)) : list.find((x) => S.orderTerminated.includes(lc(x[F.status])));
-  if (!o) return card('✅ No Terminated Posts', orderId ? `Order <code>#${e(orderId)}</code> wasn't found on your account.` : 'None of your recent posts were terminated.');
-  return renderTerminationAudit(o, s);
+  const pubKey = s.roles?.publisher?.docId || pubDocId(s.userId);
+  const list = await getOrdersForPublisher(pubKey);
+  const o = orderId
+    ? list.find((x) => lc(x.id) === lc(orderId) || lc(x[F.adCode]) === lc(orderId))
+    : list.find((x) => S.orderTerminated.includes(lc(x[F.status])));
+  if (!o) return card('✅ No Terminated Posts', orderId ? `Order <code>${e(orderId)}</code> wasn't found on your account.` : 'None of your recent posts were terminated.');
+  return renderTerminationAudit(o);
 }
-async function renderTerminationAudit(o, s) {
+
+async function renderTerminationAudit(o) {
   let healthTxt = '';
-  const chId = o.channel_id;
-  if (chId) {
-    const ch = await DB.rtGet(`${DB_SCHEMA_MAP.rtdb.channels}/${chId}`);
-    if (ch) healthTxt = `\n\n<b>Live channel check:</b>\n${healthLine({ id: chId, ...ch }, await checkChannelHealth(ch))}`;
+  if (o.channelId) {
+    const ch = await DB.fsGet(DB_SCHEMA_MAP.firestore.channels, o.channelId).catch(() => null);
+    if (ch) healthTxt = `\n\n<b>Live channel check:</b>\n${healthLine(ch, await checkChannelHealth(ch))}`;
   }
-  return card(`❌ Termination Audit — #${o.id}`,
-    `🕒 Last update: ${e(fmtTime(o[F.updatedAt]))}\n<b>Reason:</b> ${e(o[F.terminationReason] || 'No reason recorded.')}\n📊 Delivered ${e(o[F.deliveredViews] || 0)}/${e(o[F.targetViews] || 0)} views${healthTxt}\n\n<b>Common causes:</b> post deleted early, bot lost admin rights, or the channel went private.`);
+  const code = o[F.adCode] || o.id;
+  return card(`❌ Termination Audit — ${code}`,
+    `📢 Campaign: <b>${e(o.title || 'Sponsored Post')}</b>\n📡 Property: <b>${e(o.channelName || 'Channel')}</b>\n🕒 Date: ${e(fmtTime(o.deletedAt || o[F.createdAt], o.date))}\n<b>Reason:</b> ${e(o[F.terminationReason] || o.termination_reason || 'No termination reason recorded.')}\n📊 Delivered ${e(o[F.deliveredViews] || 0)}/${e(o[F.targetViews] || 0)} views${healthTxt}\n\n<b>Common causes:</b> post deleted early, @sr_adpub_bot lost admin rights, or the channel went private.`);
 }
-async function pubWithdrawals(tgId) {
-  const list = (await getWithdrawals(tgId)).slice(0, CONFIG.MAX_LIST_ITEMS);
+
+async function pubWithdrawals(s) {
+  const pubKey = s.roles?.publisher?.docId || pubDocId(s.userId);
+  const list = (await getWithdrawals(pubKey)).slice(0, CONFIG.MAX_LIST_ITEMS);
   if (!list.length) return card('💸 Withdrawals', 'No withdrawal requests found.');
   return card('💸 Withdrawal & Payout Status', list.map((w) => {
+    const code = w[F.payoutCode] || w.id;
     const h = hoursSince(w[F.createdAt]);
     const pending = S.pending.includes(lc(w[F.status]));
     const sla = pending && h !== null ? ` · ⏱ ${Math.floor(h)}h / ${CONFIG.PAYOUT_SLA_HOURS}h SLA${h > CONFIG.PAYOUT_SLA_HARD_HOURS ? ' ⚠️ OVERDUE' : ''}` : '';
-    return `${statusIcon(w[F.status])} ${e(money(w[F.amount]))} via <b>${e(w[F.method] || '—')}</b> · ${e(w[F.status] || 'unknown')}${e(sla)}\n   Requested ${e(fmtTime(w[F.createdAt]))}`;
+    return `${statusIcon(w[F.status])} <code>${e(code)}</code> · ${e(moneyBdt(w[F.amount]))} via <b>${e(w[F.method] || '—')}</b> · ${e(w[F.status] || 'Pending')}${e(sla)}\n   Requested ${e(fmtTime(w[F.createdAt], w.date))}`;
   }).join('\n'));
 }
-const PUB_RULES = card('📜 Publisher Rules & Compliance',
-  '1. Keep the SR AdNet bot as admin with post/edit/delete rights.\n2. Do not delete or edit ad posts before the order finishes.\n3. No fake views, bots, or view-buying services.\n4. Channel must stay public during an order.\n5. Payouts are processed within 24h (max 48h) after request.\n6. Repeated violations can suspend payouts.');
 
-/* =====================================================================
- * 12. SR-BRAIN — LAYER 1: NORMALIZER, DICTIONARY, FUZZY MATCHING
- * ===================================================================== */
-// Maps variants (English, Bengali script, Banglish, typos) -> canonical token.
+const PUB_RULES = card('📜 Publisher Rules & Compliance',
+  '1. Keep @sr_adpub_bot as admin with Post & Delete rights.\n2. Do not delete or edit ad posts before the order completes.\n3. No fake views, bots, or view-buying services.\n4. Groups & private channels only support Day-only packages.\n5. Payouts are processed within 2–24h (max 48h) after request.\n6. Disconnecting a property triggers a 24h reconnect cooldown.');
+
 const SYNONYMS = {
-  money: ['tk', 'taka', 'poisa', 'paisa', 'tak', 'টাকা', 'পয়সা', 'balance', 'blance', 'balanc', 'ballance', 'fund', 'funds', 'cash', 'wallet', 'walet', 'ওয়ালেট', 'ব্যালেন্স', 'earning', 'earnings', 'income', 'ay', 'aay', 'আয়'],
+  money: ['tk', 'taka', 'poisa', 'paisa', 'tak', 'টাকা', 'পয়সা', 'balance', 'blance', 'balanc', 'ballance', 'fund', 'funds', 'cash', 'wallet', 'walet', 'ওয়ালেট', 'ব্যালেন্স', 'earning', 'earnings', 'income', 'ay', 'aay', 'আয়', 'dollar', 'usdt'],
   why: ['kno', 'keno', 'kn', 'kene', 'kyano', 'কেন', 'why', 'y', 'wy', 'whyy', 'reason', 'karon', 'karone', 'কারণ'],
   how: ['kivabe', 'kivaabe', 'kibhabe', 'kemne', 'kemon', 'kemone', 'কিভাবে', 'কীভাবে', 'how', 'hw', 'howto'],
   what: ['ki', 'kii', 'kী', 'কি', 'কী', 'what', 'wat', 'wht'],
@@ -656,6 +953,7 @@ const SYNONYMS = {
   that: ['oita', 'oi', 'eta', 'ota', 'that', 'it', 'this', 'same', 'seta', 'sheta', 'ওটা', 'এটা', 'সেটা', 'about', 'what about'],
   status: ['status', 'stats', 'state', 'obostha', 'অবস্থা', 'update', 'progress', 'koto', 'কত', 'how much', 'how many'],
 };
+
 const PHRASE_TABLE = [];
 const TOKEN_TABLE = new Map();
 for (const [canon, variants] of Object.entries(SYNONYMS)) {
@@ -683,16 +981,19 @@ function levenshtein(a, b) {
   }
   return prev[n];
 }
+
 function trigrams(s) {
   const p = `  ${s} `; const set = new Set();
   for (let i = 0; i < p.length - 2; i++) set.add(p.slice(i, i + 3));
   return set;
 }
+
 function trigramSimilarity(a, b) {
   const A = trigrams(a), B = trigrams(b); let inter = 0;
   for (const t of A) if (B.has(t)) inter++;
   return inter / (A.size + B.size - inter || 1);
 }
+
 const fuzzyCache = new Map();
 function fuzzyCanon(tok) {
   if (TOKEN_TABLE.has(tok)) return TOKEN_TABLE.get(tok);
@@ -712,18 +1013,20 @@ function fuzzyCanon(tok) {
   fuzzyCache.set(tok, res);
   return res;
 }
+
 function detectLanguage(raw) {
   if (/[\u0980-\u09FF]/.test(raw)) return 'bn';
   const banglishHits = (raw.toLowerCase().match(/\b(ki|keno|kno|kivabe|nai|ase|ashe|hoise|hoy|korbo|korse|dise|taka|bhai|vai|amar|ami|apni|tumi|ekhono|akhono|kobe|kom)\b/g) || []).length;
   return banglishHits >= 1 ? 'banglish' : 'en';
 }
+
 function normalize(raw) {
   let text = ` ${String(raw || '').toLowerCase().replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ')} `;
   const concepts = new Set();
   for (const [phrase, canon] of PHRASE_TABLE) {
     if (text.includes(` ${phrase} `) || text.includes(phrase)) { concepts.add(canon); text = text.split(phrase).join(' '); }
   }
-  const tokens = text.split(/[^\p{L}\p{N}@#_]+/u).filter(Boolean);
+  const tokens = text.split(/[^\p{L}\p{N}@#_-]+/u).filter(Boolean);
   for (const t of tokens) {
     const c = TOKEN_TABLE.get(t) || fuzzyCanon(t);
     if (c) concepts.add(c);
@@ -731,24 +1034,31 @@ function normalize(raw) {
   return { tokens, concepts, lang: detectLanguage(raw) };
 }
 
-/* =====================================================================
- * 13. SR-BRAIN — LAYER 2: ENTITY EXTRACTION & CONTEXT MEMORY
- * ===================================================================== */
 const PAYMENT_METHODS = [
   ['bKash', /\b(bkash|bkas|bikash|বিকাশ)\b/i],
   ['Nagad', /\b(nagad|nogod|nagod|নগদ)\b/i],
   ['Rocket', /\b(rocket|roket|রকেট)\b/i],
-  ['USDT', /\b(usdt|tether|trc20|bep20)\b/i],
-  ['Binance', /\b(binance|binanse|bnb|binance pay)\b/i],
-  ['Payeer', /\b(payeer|payer|peyer)\b/i],
+  ['USDT', /\b(usdt|tether|trc20|bep20|solana|polygon|ton)\b/i],
+  ['TRX', /\b(trx|tron)\b/i],
+  ['GRAM', /\b(gram)\b/i],
+  ['BNB', /\b(bnb|binance)\b/i],
 ];
+
 function extractEntities(raw) {
   const out = { ids: [], channels: [], amount: null, method: null, timeHours: null, txId: null };
-  for (const m of raw.matchAll(/#\s?([A-Za-z0-9_-]{2,40})/g)) out.ids.push(m[1]);
-  for (const m of raw.matchAll(/\b(?:id|order|campaign|camp|ord|cmp)\s*[:#-]?\s*([A-Za-z0-9_-]{3,40})\b/gi)) if (!out.ids.includes(m[1]) && /\d/.test(m[1])) out.ids.push(m[1]);
+  for (const m of raw.matchAll(/\b((?:ORD|DEP|TRX|PAY|CHN|TKT)-[A-Z0-9]{4,10})\b/gi)) {
+    const code = m[1].toUpperCase();
+    if (!out.ids.includes(code)) out.ids.push(code);
+  }
+  for (const m of raw.matchAll(/#\s?([A-Za-z0-9_-]{2,40})/g)) {
+    if (!out.ids.includes(m[1])) out.ids.push(m[1]);
+  }
+  for (const m of raw.matchAll(/\b(?:id|order|campaign|camp|ord|cmp)\s*[:#-]?\s*([A-Za-z0-9_-]{3,40})\b/gi)) {
+    if (!out.ids.includes(m[1]) && /\d/.test(m[1])) out.ids.push(m[1]);
+  }
   for (const m of raw.matchAll(/@([A-Za-z][A-Za-z0-9_]{3,31})/g)) out.channels.push(m[1]);
   for (const m of raw.matchAll(/t\.me\/([A-Za-z][A-Za-z0-9_]{3,31})/g)) out.channels.push(m[1]);
-  const amt = raw.match(/(?:৳|tk|taka|\$|usdt|bdt)?\s?(\d{2,7}(?:[.,]\d{1,2})?)\s?(?:৳|tk|taka|\$|usdt|bdt|টাকা)?/i);
+  const amt = raw.match(/(?:৳|tk|taka|\$|usdt|bdt)?\s?(\d{1,7}(?:[.,]\d{1,2})?)\s?(?:৳|tk|taka|\$|usdt|bdt|টাকা)?/i);
   if (amt && /(৳|tk|taka|\$|usdt|bdt|টাকা)/i.test(amt[0])) out.amount = Number(amt[1].replace(',', '.'));
   for (const [name, re] of PAYMENT_METHODS) if (re.test(raw)) { out.method = name; break; }
   const tm = raw.match(/(\d{1,3})\s?(h|hr|hrs|hour|hours|ghonta|ঘন্টা|d|day|days|din|দিন)\b/i);
@@ -757,6 +1067,7 @@ function extractEntities(raw) {
   if (tx) out.txId = tx[1];
   return out;
 }
+
 function updateContext(s, ent, intent, raw) {
   const c = s.ctx;
   if (ent.ids.length) {
@@ -771,25 +1082,23 @@ function updateContext(s, ent, intent, raw) {
   if (c.turns.length > 12) c.turns.shift();
 }
 
-/* =====================================================================
- * 14. SR-BRAIN — LAYER 3: WEIGHTED MULTI-INTENT SCORING
- * ===================================================================== */
 const INTENTS = {
-  AD_REJECTION:      { roles: ['ADVERTISER'], w: { reject: 50, ad: 25, why: 15, what: 5 } },
-  POST_TERMINATED:   { roles: ['PUBLISHER'],  w: { deleted: 45, post: 30, why: 15, channel: 5 } },
-  VIEW_DISPUTE:      { roles: ['ADVERTISER', 'PUBLISHER'], w: { views: 50, low: 30, why: 10, post: 5, ad: 5 } },
-  PAYOUT_DELAY:      { roles: ['PUBLISHER'],  w: { withdraw: 50, late: 25, not_received: 20, money: 5 } },
-  DEPOSIT_MISSING:   { roles: ['ADVERTISER'], w: { deposit: 50, not_received: 30, money: 10, late: 10 } },
-  BOT_ADMIN_LOST:    { roles: ['PUBLISHER'],  w: { admin: 65, channel: 20, deleted: 10, why: 5 } },
-  ESCROW_LOCKED:     { roles: ['ADVERTISER', 'PUBLISHER'], w: { escrow: 60, money: 25, why: 10 } },
-  CHANNEL_HEALTH:    { roles: ['PUBLISHER'],  w: { channel: 50, status: 25, admin: 10, views: 5 } },
-  RULES_COMPLIANCE:  { roles: ['ADVERTISER', 'PUBLISHER'], w: { rules: 70, how: 10, what: 10 } },
-  ACCOUNT_STATUS:    { roles: ['ADVERTISER', 'PUBLISHER'], w: { account: 60, status: 20, why: 10 } },
-  WALLET_BALANCE:    { roles: ['ADVERTISER', 'PUBLISHER'], w: { money: 60, status: 25, what: 10 } },
-  HUMAN_REQUEST:     { roles: ['ADVERTISER', 'PUBLISHER'], w: { human: 90 } },
-  GREETING_HELP:     { roles: ['ADVERTISER', 'PUBLISHER'], w: { greet: 85 } },
+  AD_REJECTION: { roles: ['ADVERTISER'], w: { reject: 50, ad: 25, why: 15, what: 5 } },
+  POST_TERMINATED: { roles: ['PUBLISHER'], w: { deleted: 45, post: 30, why: 15, channel: 5 } },
+  VIEW_DISPUTE: { roles: ['ADVERTISER', 'PUBLISHER'], w: { views: 50, low: 30, why: 10, post: 5, ad: 5 } },
+  PAYOUT_DELAY: { roles: ['PUBLISHER'], w: { withdraw: 50, late: 25, not_received: 20, money: 5 } },
+  DEPOSIT_MISSING: { roles: ['ADVERTISER'], w: { deposit: 50, not_received: 30, money: 10, late: 10 } },
+  BOT_ADMIN_LOST: { roles: ['PUBLISHER'], w: { admin: 65, channel: 20, deleted: 10, why: 5 } },
+  ESCROW_LOCKED: { roles: ['ADVERTISER', 'PUBLISHER'], w: { escrow: 60, money: 25, why: 10 } },
+  CHANNEL_HEALTH: { roles: ['PUBLISHER'], w: { channel: 50, status: 25, admin: 10, views: 5 } },
+  RULES_COMPLIANCE: { roles: ['ADVERTISER', 'PUBLISHER'], w: { rules: 70, how: 10, what: 10 } },
+  ACCOUNT_STATUS: { roles: ['ADVERTISER', 'PUBLISHER'], w: { account: 60, status: 20, why: 10 } },
+  WALLET_BALANCE: { roles: ['ADVERTISER', 'PUBLISHER'], w: { money: 60, status: 25, what: 10 } },
+  HUMAN_REQUEST: { roles: ['ADVERTISER', 'PUBLISHER'], w: { human: 90 } },
+  GREETING_HELP: { roles: ['ADVERTISER', 'PUBLISHER'], w: { greet: 85 } },
   FOLLOW_UP_CLARIFICATION: { roles: ['ADVERTISER', 'PUBLISHER'], w: { that: 45, why: 25, status: 15 } },
 };
+
 function scoreIntents(norm, ent, s) {
   const scores = {};
   for (const [name, def] of Object.entries(INTENTS)) {
@@ -798,18 +1107,15 @@ function scoreIntents(norm, ent, s) {
     if (!def.roles.includes(s.portal)) sc *= 0.55;
     scores[name] = sc;
   }
-  // Entity boosts
   if (ent.method) { scores.PAYOUT_DELAY += s.portal === 'PUBLISHER' ? 15 : 0; scores.DEPOSIT_MISSING += s.portal === 'ADVERTISER' ? 15 : 0; }
   if (ent.txId) scores.DEPOSIT_MISSING += 20;
   if (ent.channels.length) { scores.CHANNEL_HEALTH += 15; scores.BOT_ADMIN_LOST += 10; }
-  // Follow-up: short message with an ID or pronoun and prior intent
   if (s.ctx.lastIntent && (ent.ids.length || norm.concepts.has('that')) && norm.tokens.length <= 6) {
     scores.FOLLOW_UP_CLARIFICATION += 40;
   }
   const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
   let [top, topScore] = ranked[0];
   const second = ranked[1][1];
-  // Margin bonus: clear winner gets more confidence
   let confidence = Math.min(100, topScore + Math.max(0, (topScore - second) * 0.25));
   if (topScore === 0) { top = 'UNKNOWN'; confidence = 0; }
   if (top === 'FOLLOW_UP_CLARIFICATION' && s.ctx.lastIntent) {
@@ -818,166 +1124,198 @@ function scoreIntents(norm, ent, s) {
   return { intent: top, confidence: Math.round(confidence), followUp: false, ranked };
 }
 
-/* =====================================================================
- * 15. SR-BRAIN — LAYER 4: LIVE FACT-FINDER (zero hallucination)
- *     Returns { evidence:[], cause, steps:[], anomaly:boolean, anomalyNote }
- * ===================================================================== */
+function SYN_has(s, concept) { return !!s._lastNorm?.concepts?.has(concept); }
+
 async function findFacts(intent, s, ent) {
-  const tgId = s.userId;
-  const pubId = s.roles?.publisher?.pubId;
+  const advKey = s.roles?.advertiser?.docId || advDocId(s.userId);
+  const pubKey = s.roles?.publisher?.docId || pubDocId(s.userId);
   const R = { evidence: [], cause: null, steps: [], anomaly: false, anomalyNote: null, found: false };
   switch (intent) {
     case 'AD_REJECTION': {
-      const camps = await getCampaigns(tgId);
+      const camps = await getCampaigns(s.userId, advKey);
       const id = ent.ids[0] || s.ctx.campaignId;
-      const c = id ? camps.find((x) => String(x.id) === String(id)) : camps.find((x) => S.campaignRejected.includes(lc(x[F.status])));
-      if (!c) { R.cause = id ? `I couldn't find campaign #${id} on your account.` : 'None of your recent campaigns are marked as rejected.'; R.found = true; break; }
-      s.ctx.campaignId = c.id; R.found = true;
+      const c = id
+        ? camps.find((x) => lc(x.id) === lc(id) || lc(x[F.adCode]) === lc(id))
+        : camps.find((x) => S.campaignRejected.includes(lc(x[F.status])));
+      if (!c) { R.cause = id ? `I couldn't find campaign ${id} on your account.` : 'None of your recent campaigns are marked as rejected.'; R.found = true; break; }
+      const code = c[F.adCode] || c.id;
+      s.ctx.campaignId = code; R.found = true;
       const audit = await getAdAudit(c.id);
-      const reason = audit?.reason || audit?.rejection_reason || c[F.rejectionReason];
-      const kw = audit?.flagged_keywords || c[F.flaggedKeywords] || [];
+      const reason = audit?.reason || audit?.rejection_reason || c[F.rejectionReason] || c.rejectionReason || c.rejection_reason;
+      const kw = audit?.flagged_keywords || c[F.flaggedKeywords] || c.flagged_keywords || [];
       const kwList = Array.isArray(kw) ? kw : Object.values(kw || {});
-      R.evidence.push(`Campaign #${c.id} "${c[F.campaignTitle] || 'Untitled'}"`, `Status: ${c[F.status] || 'unknown'}`, `Reviewed: ${fmtTime(audit?.created_at || c[F.updatedAt])}`);
+      R.evidence.push(`Campaign ${code} "${c[F.campaignTitle] || 'Untitled'}"`, `Status: ${c[F.status] || 'unknown'}`, `Date: ${fmtTime(audit?.created_at || c[F.updatedAt] || c[F.createdAt], c.date)}`);
       if (kwList.length) R.evidence.push(`Flagged words: ${kwList.join(', ')}`);
-      if (!S.campaignRejected.includes(lc(c[F.status]))) { R.cause = `Campaign #${c.id} is not rejected — its status is "${c[F.status]}".`; break; }
+      if (!S.campaignRejected.includes(lc(c[F.status]))) { R.cause = `Campaign ${code} is not rejected — its status is "${c[F.status]}".`; break; }
       R.cause = reason || 'The reviewer did not record a reason.';
       if (!reason) { R.anomaly = true; R.anomalyNote = 'Rejected campaign has no recorded reason.'; }
       R.steps = ['Edit the ad and remove the flagged words or claims.', 'Make sure the link works and matches the ad text.', 'Resubmit from the Advertiser app.'];
       break;
     }
     case 'POST_TERMINATED': {
-      const orders = await getOrdersForPublisher(pubId);
+      const orders = await getOrdersForPublisher(pubKey);
       const id = ent.ids[0] || s.ctx.orderId;
-      const o = id ? orders.find((x) => String(x.id) === String(id)) : orders.find((x) => S.orderTerminated.includes(lc(x[F.status])));
-      if (!o) { R.cause = id ? `I couldn't find order #${id} on your account.` : 'None of your recent orders were terminated.'; R.found = true; break; }
-      s.ctx.orderId = o.id; R.found = true;
-      R.evidence.push(`Order #${o.id}`, `Status: ${o[F.status]}`, `Delivered ${o[F.deliveredViews] || 0}/${o[F.targetViews] || 0} views`, `Updated: ${fmtTime(o[F.updatedAt])}`);
-      if (o.channel_id) {
-        const ch = await DB.rtGet(`${DB_SCHEMA_MAP.rtdb.channels}/${o.channel_id}`);
+      const o = id
+        ? orders.find((x) => lc(x.id) === lc(id) || lc(x[F.adCode]) === lc(id))
+        : orders.find((x) => S.orderTerminated.includes(lc(x[F.status])));
+      if (!o) { R.cause = id ? `I couldn't find order ${id} on your account.` : 'None of your recent orders were terminated.'; R.found = true; break; }
+      const code = o[F.adCode] || o.id;
+      s.ctx.orderId = code; R.found = true;
+      R.evidence.push(`Order ${code} (${o.channelName || 'Channel'})`, `Status: ${o[F.status]}`, `Delivered ${o[F.deliveredViews] || 0}/${o[F.targetViews] || 0} views`, `Date: ${fmtTime(o.deletedAt || o[F.createdAt], o.date)}`);
+      if (o.channelId) {
+        const ch = await DB.fsGet(DB_SCHEMA_MAP.firestore.channels, o.channelId).catch(() => null);
         if (ch) {
           const h = await checkChannelHealth(ch);
           R.evidence.push(`Bot admin now: ${h.isAdmin ? 'yes' : 'NO'}${h.missingRights.length ? ` (missing ${h.missingRights.join(', ')})` : ''}`);
-          if (!h.isAdmin) R.steps.push('Re-add the SR AdNet bot as admin with post/edit/delete rights.');
+          if (!h.isAdmin) R.steps.push('Re-add @sr_adpub_bot as admin with Post & Delete rights.');
         }
       }
-      R.cause = o[F.terminationReason] || 'No termination reason was recorded.';
-      if (!o[F.terminationReason]) { R.anomaly = true; R.anomalyNote = 'Terminated order has no recorded reason.'; }
+      R.cause = o[F.terminationReason] || o.termination_reason || 'No termination reason was recorded.';
+      if (!o[F.terminationReason] && !o.termination_reason) { R.anomaly = true; R.anomalyNote = 'Terminated order has no recorded reason.'; }
       R.steps.push('Keep future ad posts live until the order completes.', 'Do not edit or delete the post during delivery.');
       break;
     }
     case 'VIEW_DISPUTE': {
       R.found = true;
       if (s.portal === 'PUBLISHER') {
-        const orders = await getOrdersForPublisher(pubId);
+        const orders = await getOrdersForPublisher(pubKey);
         const id = ent.ids[0] || s.ctx.orderId;
-        const o = id ? orders.find((x) => String(x.id) === String(id)) : orders[0];
-        if (!o) { R.cause = 'No orders found to check views on.'; break; }
-        s.ctx.orderId = o.id;
-        R.evidence.push(`Order #${o.id}: ${o[F.deliveredViews] || 0}/${o[F.targetViews] || 0} views (${progressBar(o[F.deliveredViews], o[F.targetViews])})`);
+        const o = id ? orders.find((x) => lc(x.id) === lc(id) || lc(x[F.adCode]) === lc(id)) : orders[0];
+        if (!o) { R.cause = 'No broadcast orders found to check views on.'; break; }
+        const code = o[F.adCode] || o.id;
+        s.ctx.orderId = code;
+        R.evidence.push(`Order ${code}: ${o[F.deliveredViews] || 0}/${o[F.targetViews] || 0} views (${progressBar(o[F.deliveredViews], o[F.targetViews])})`);
         R.cause = 'Views are counted from the live post. Only organic views from your channel count.';
       } else {
-        const camps = await getCampaigns(tgId);
+        const camps = await getCampaigns(s.userId, advKey);
         const id = ent.ids[0] || s.ctx.campaignId;
-        const c = id ? camps.find((x) => String(x.id) === String(id)) : camps.find((x) => S.campaignActive.includes(lc(x[F.status]))) || camps[0];
+        const c = id
+          ? camps.find((x) => lc(x.id) === lc(id) || lc(x[F.adCode]) === lc(id))
+          : camps.find((x) => S.campaignActive.includes(lc(x[F.status]))) || camps[0];
         if (!c) { R.cause = 'No campaigns found to check views on.'; break; }
-        s.ctx.campaignId = c.id;
-        const orders = newest(entries(await DB.rtQuery(DB_SCHEMA_MAP.rtdb.orders, F.orderCampaignId, c.id)));
-        const delivered = orders.reduce((a, o) => a + Number(o[F.deliveredViews] || 0), 0);
-        const target = orders.reduce((a, o) => a + Number(o[F.targetViews] || 0), 0);
-        R.evidence.push(`Campaign #${c.id}`, `${orders.length} channel orders`, `Delivered ${delivered}/${target} views`);
-        R.cause = 'Views are delivered across several channels and update as posts get seen. Escrow is only charged for delivered views.';
+        const code = c[F.adCode] || c.id;
+        s.ctx.campaignId = code;
+        const orders = await getBroadcastsForAd(c.id);
+        const delivered = orders.length
+          ? orders.reduce((a, o) => a + Number(o[F.deliveredViews] || 0), 0)
+          : Number(c.deliveredCount || 0);
+        const target = orders.length
+          ? orders.reduce((a, o) => a + Number(o[F.targetViews] || 0), 0)
+          : Number(c.packageValue || 0);
+        R.evidence.push(`Campaign ${code}`, `${orders.length} broadcast placements`, `Delivered ${delivered}/${target} views`);
+        R.cause = 'Views are tracked across live publisher placements and update automatically as posts get seen.';
       }
       R.steps = ['Allow up to 24 hours for views to settle.', 'If numbers stay flat after 24h, ask for a human agent with the order or campaign ID.'];
       break;
     }
     case 'PAYOUT_DELAY': {
       R.found = true;
-      const list = await getWithdrawals(tgId);
+      const list = await getWithdrawals(pubKey);
+      const id = ent.ids[0];
+      const byCode = id ? list.find((w) => lc(w.id) === lc(id) || lc(w[F.payoutCode]) === lc(id)) : null;
       const pending = list.filter((w) => S.pending.includes(lc(w[F.status])));
-      const target = pending[0] || list[0];
+      const target = byCode || pending[0] || list[0];
       if (!target) { R.cause = 'I found no withdrawal requests on your account.'; R.steps = ['Request a withdrawal from the Publisher app.']; break; }
+      const code = target[F.payoutCode] || target.id;
       const h = hoursSince(target[F.createdAt]);
-      R.evidence.push(`Withdrawal ${money(target[F.amount])} via ${target[F.method] || '—'}`, `Status: ${target[F.status]}`, `Requested ${fmtTime(target[F.createdAt])}${h !== null ? ` (${Math.floor(h)}h ago)` : ''}`);
+      R.evidence.push(`Withdrawal ${code}: ${moneyBdt(target[F.amount])} via ${target[F.method] || '—'}`, `Status: ${target[F.status]}`, `Requested ${fmtTime(target[F.createdAt], target.date)}${h !== null ? ` (${Math.floor(h)}h ago)` : ''}`);
       if (S.completed.includes(lc(target[F.status]))) {
-        R.cause = `This payout is marked as paid${target[F.txId] ? ` (TX ${target[F.txId]})` : ''}.`;
+        R.cause = `This payout is marked as paid${target.account ? ` to ${target.account}` : ''}.`;
         R.steps = ['Check your wallet app history for the transaction.', 'If it is not there, send a screenshot to a human agent.'];
         if (ent.method || SYN_has(s, 'not_received')) { R.anomaly = true; R.anomalyNote = 'Payout marked paid but user reports not receiving it.'; }
       } else if (S.pending.includes(lc(target[F.status]))) {
         if (h !== null && h > CONFIG.PAYOUT_SLA_HARD_HOURS) {
           R.cause = `Your payout is past our ${CONFIG.PAYOUT_SLA_HARD_HOURS}h limit. That is our delay, not yours.`;
-          R.anomaly = true; R.anomalyNote = `Withdrawal pending ${Math.floor(h)}h (> ${CONFIG.PAYOUT_SLA_HARD_HOURS}h SLA).`;
+          R.anomaly = true; R.anomalyNote = `Withdrawal ${code} pending ${Math.floor(h)}h (> ${CONFIG.PAYOUT_SLA_HARD_HOURS}h SLA).`;
         } else {
-          R.cause = `Your payout is in the queue. Normal processing time is ${CONFIG.PAYOUT_SLA_HOURS}h (max ${CONFIG.PAYOUT_SLA_HARD_HOURS}h).`;
+          R.cause = `Your payout is in the queue. Normal processing time is 2–${CONFIG.PAYOUT_SLA_HOURS}h (max ${CONFIG.PAYOUT_SLA_HARD_HOURS}h).`;
           R.steps = [`Expected by ${fmtTime(toMs(target[F.createdAt]) + CONFIG.PAYOUT_SLA_HOURS * 3600000)}.`, 'No action needed — you will be notified when it is sent.'];
         }
       } else {
         R.cause = `This payout was ${target[F.status]}${target.reason ? `: ${target.reason}` : ''}.`;
-        R.steps = ['Check your payout account details.', 'The amount returns to your wallet if a payout fails.'];
+        R.steps = ['Check your payout account details.', 'The amount returns to your balance if a payout is rejected.'];
       }
       break;
     }
     case 'DEPOSIT_MISSING': {
       R.found = true;
-      const list = await getDeposits(tgId);
+      const list = await getDeposits(s.userId, advKey);
       let d = null;
-      if (ent.txId) d = list.find((x) => lc(x[F.txId]) === lc(ent.txId));
-      if (!d && (ent.amount || s.ctx.amount)) d = list.find((x) => Number(x[F.amount]) === Number(ent.amount || s.ctx.amount));
+      if (ent.ids.length) d = list.find((x) => lc(x[F.trxCode]) === lc(ent.ids[0]) || lc(x.id) === lc(ent.ids[0]));
+      if (!d && ent.txId) d = list.find((x) => lc(x[F.txId]) === lc(ent.txId) || lc(x[F.trxCode]) === lc(ent.txId));
+      if (!d && (ent.amount || s.ctx.amount)) {
+        const amt = Number(ent.amount || s.ctx.amount);
+        d = list.find((x) => Number(x[F.amount]) === amt || Number(x[F.bdtAmount]) === amt);
+      }
       if (!d) d = list[0];
-      if (!d) { R.cause = 'I found no deposit records on your account.'; R.steps = ['Send your payment screenshot and TX ID to a human agent.']; R.anomaly = !!(ent.txId || ent.amount); R.anomalyNote = R.anomaly ? 'User claims a deposit but no record exists.' : null; break; }
-      R.evidence.push(`Deposit ${money(d[F.amount])} via ${d[F.method] || '—'}`, `TX: ${d[F.txId] || '—'}`, `Status: ${d[F.status]}`, `Submitted ${fmtTime(d[F.createdAt])}`);
+      if (!d) {
+        R.cause = 'I found no deposit records on your account.';
+        R.steps = ['Submit your deposit hash/TrxID in the Advertiser app.', 'Or send your payment screenshot and TrxID to a human agent.'];
+        R.anomaly = !!(ent.txId || ent.amount);
+        R.anomalyNote = R.anomaly ? 'User claims a deposit but no record exists.' : null;
+        break;
+      }
+      const code = d[F.trxCode] || d.id;
+      const bdtPart = d[F.bdtAmount] ? ` (${moneyBdt(d[F.bdtAmount])})` : '';
+      R.evidence.push(`Deposit ${code}: ${moneyUsd(d[F.amount])}${bdtPart} via ${d[F.method] || '—'}`, `Ref: ${d[F.txId] || '—'}`, `Status: ${d[F.status]}`, `Submitted ${fmtTime(d[F.createdAt], d.date)}`);
       if (S.completed.includes(lc(d[F.status]))) {
-        const w = wallet(await getAdvertiser(tgId));
-        R.evidence.push(`Current wallet: ${money(w.available)} available, ${money(w.escrow)} escrow`);
+        const w = wallet(await getAdvertiser(s.userId));
+        R.evidence.push(`Current wallet: ${moneyUsd(w.available)} available`);
         R.cause = 'This deposit is marked as completed and credited.';
-        R.anomaly = true; R.anomalyNote = 'Deposit marked completed in DB but user reports it missing.';
+        R.anomaly = true; R.anomalyNote = `Deposit ${code} marked completed in DB but user reports it missing.`;
       } else if (S.pending.includes(lc(d[F.status]))) {
         const h = hoursSince(d[F.createdAt]);
         R.cause = 'Your deposit is still being verified.';
-        R.steps = ['Verification usually takes up to 2 hours.', 'Make sure the TX ID you entered is correct.'];
-        if (h !== null && h > 12) { R.anomaly = true; R.anomalyNote = `Deposit pending ${Math.floor(h)}h.`; }
+        R.steps = ['Verification usually takes up to 2 hours.', 'Make sure the Transaction Hash / TrxID you entered is correct.'];
+        if (h !== null && h > 12) { R.anomaly = true; R.anomalyNote = `Deposit ${code} pending ${Math.floor(h)}h.`; }
       } else {
         R.cause = `This deposit was ${d[F.status]}${d.reason ? `: ${d.reason}` : ''}.`;
-        R.steps = ['Check the TX ID and amount.', 'Send the payment screenshot to a human agent.'];
+        R.steps = ['Check the TrxID/Hash and amount.', 'Send the payment screenshot to a human agent.'];
       }
       break;
     }
     case 'BOT_ADMIN_LOST':
     case 'CHANNEL_HEALTH': {
       R.found = true;
-      let chs = await getChannels(pubId);
+      let chs = await getChannels(pubKey);
       const want = ent.channels[0] || s.ctx.channel;
-      if (want) chs = chs.filter((c) => lc(c[F.channelUsername]).replace(/^@/, '') === lc(want));
-      if (!chs.length) { R.cause = want ? `@${want} is not connected to your publisher account.` : 'You have no connected channels.'; break; }
+      if (want) chs = chs.filter((c) => lc(c[F.channelUsername]).replace(/^@/, '') === lc(want) || lc(c[F.channelCode]) === lc(want));
+      if (!chs.length) { R.cause = want ? `@${want} is not connected to your publisher account.` : 'You have no connected channels or groups.'; break; }
       const bad = [];
       for (const c of chs.slice(0, CONFIG.MAX_LIST_ITEMS)) {
         const h = await checkChannelHealth(c);
-        const name = c[F.channelUsername] ? `@${String(c[F.channelUsername]).replace(/^@/, '')}` : c.id;
-        R.evidence.push(`${name}: ${!h.reachable ? 'unreachable' : h.isAdmin ? (h.missingRights.length ? `admin, missing ${h.missingRights.join(', ')}` : 'healthy') : 'bot NOT admin'}${h.members !== null ? `, ${h.members} subs` : ''}`);
+        const name = c[F.channelUsername] && !/^-?\d+$/.test(String(c[F.channelUsername]))
+          ? `@${String(c[F.channelUsername]).replace(/^@/, '')}`
+          : (c[F.name] || c[F.channelCode] || c.id);
+        R.evidence.push(`${name}: ${!h.reachable ? 'unreachable' : h.isAdmin ? (h.missingRights.length ? `admin, missing ${h.missingRights.join(', ')}` : 'healthy') : 'bot NOT admin'}${h.members !== null ? `, ${h.members} members` : ''}`);
         if (!h.isAdmin || h.missingRights.length || !h.reachable) bad.push(name);
       }
       if (bad.length) {
-        R.cause = `The bot has lost access or rights in ${bad.join(', ')}. Orders cannot be delivered there until this is fixed.`;
-        R.steps = ['Open channel settings → Administrators.', 'Add the SR AdNet bot as admin.', 'Enable Post, Edit and Delete messages.', 'Come back and tap Channel Health to re-check.'];
+        R.cause = `@sr_adpub_bot has lost access or rights in ${bad.join(', ')}. Orders cannot be delivered there until fixed.`;
+        R.steps = ['Open channel/group settings → Administrators.', 'Add @sr_adpub_bot as admin.', 'Enable Post & Delete messages.', 'Tap Channel Health here to re-check.'];
       } else {
-        R.cause = 'All checked channels are healthy and the bot has the right permissions.';
+        R.cause = 'All checked properties are healthy and @sr_adpub_bot has the right permissions.';
       }
       break;
     }
     case 'ESCROW_LOCKED': {
       R.found = true;
-      const rec = s.portal === 'ADVERTISER' ? await getAdvertiser(tgId) : await getPublisher(tgId, pubId);
-      const w = wallet(rec);
-      R.evidence.push(`Available: ${money(w.available)}`, `Escrow: ${money(w.escrow)}`);
       if (s.portal === 'ADVERTISER') {
-        const active = (await getCampaigns(tgId)).filter((c) => S.campaignActive.includes(lc(c[F.status])) || S.pending.includes(lc(c[F.status])));
-        R.evidence.push(`${active.length} active or pending campaigns`);
-        R.cause = active.length ? 'Your escrow is the budget reserved for your running campaigns. It is released as views are delivered, and the rest returns when they end.' : 'You have escrow but no active campaigns.';
-        if (!active.length && w.escrow > 0) { R.anomaly = true; R.anomalyNote = 'Escrow held with no active campaigns.'; }
+        const rec = await getAdvertiser(s.userId);
+        const w = wallet(rec);
+        const active = (await getCampaigns(s.userId, advKey)).filter((c) => ['in review', 'processing', 'active'].includes(lc(c[F.status])));
+        R.evidence.push(`Available: ${moneyUsd(w.available)}`, `Running / In Review campaigns: ${active.length}`);
+        R.cause = active.length
+          ? 'Your ad budget was deducted when launching your running/in-review campaigns. If an ad is rejected, the budget returns to your balance.'
+          : 'You currently have no funds locked in active campaigns.';
       } else {
-        const running = (await getOrdersForPublisher(pubId)).filter((o) => !S.completed.includes(lc(o[F.status])) && !S.orderTerminated.includes(lc(o[F.status])));
-        R.evidence.push(`${running.length} orders still in progress`);
-        R.cause = running.length ? 'Escrow holds earnings from orders still running. It moves to withdrawable once each order is verified.' : 'You have escrow but no running orders.';
-        if (!running.length && w.escrow > 0) { R.anomaly = true; R.anomalyNote = 'Publisher escrow held with no running orders.'; }
+        const rec = await getPublisher(s.userId, s.roles?.publisher?.pubId);
+        const w = wallet(rec);
+        const running = (await getOrdersForPublisher(pubKey)).filter((o) => !S.completed.includes(lc(o[F.status])) && !S.orderTerminated.includes(lc(o[F.status])));
+        R.evidence.push(`Available: ${moneyBdt(w.available)}`, `Pending: ${moneyBdt(w.pendingEarnings || w.escrow)}`, `Orders still running: ${running.length}`);
+        R.cause = running.length || (w.pendingEarnings > 0)
+          ? 'Pending funds come from running orders or pending withdrawal requests. Completed ad rewards credit directly to your Available Balance.'
+          : 'You have no funds currently locked.';
       }
       break;
     }
@@ -989,26 +1327,27 @@ async function findFacts(intent, s, ent) {
       if (/ban|suspend|block|disable/i.test(st)) {
         R.cause = `Your account is ${st}${rec?.[F.banReason] ? `: ${rec[F.banReason]}` : ''}.`;
         R.anomaly = true; R.anomalyNote = 'Restricted account — needs human review.';
-      } else R.cause = 'Your account is in good standing.';
+      } else R.cause = 'Your account is active and in good standing.';
       break;
     }
     case 'WALLET_BALANCE': {
       R.found = true;
-      const rec = s.portal === 'ADVERTISER' ? await getAdvertiser(tgId) : await getPublisher(tgId, pubId);
-      const w = wallet(rec);
-      R.evidence.push(`Available: ${money(w.available)}`, `Escrow: ${money(w.escrow)}`);
-      R.cause = `You have ${money(w.available)} available and ${money(w.escrow)} held in escrow.`;
+      if (s.portal === 'ADVERTISER') {
+        const w = wallet(await getAdvertiser(s.userId));
+        R.evidence.push(`Available: ${moneyUsd(w.available)}`);
+        R.cause = `You have ${moneyUsd(w.available)} available in your Advertiser wallet.`;
+      } else {
+        const w = wallet(await getPublisher(s.userId, s.roles?.publisher?.pubId));
+        R.evidence.push(`Available: ${moneyBdt(w.available)}`, `Pending: ${moneyBdt(w.pendingEarnings || w.escrow)}`, `Lifetime: ${moneyBdt(w.totalEarnings)}`);
+        R.cause = `You have ${moneyBdt(w.available)} available and ${moneyBdt(w.pendingEarnings || w.escrow)} pending clearance.`;
+      }
       break;
     }
     default: break;
   }
   return R;
 }
-function SYN_has(s, concept) { return !!s._lastNorm?.concepts?.has(concept); }
 
-/* =====================================================================
- * 16. SR-BRAIN — LAYER 5: HUMAN-LIKE RESPONSE SYNTHESIZER
- * ===================================================================== */
 const OPENERS = {
   en: {
     AD_REJECTION: 'I understand — a rejected ad is frustrating. I checked your campaign directly.',
@@ -1018,7 +1357,7 @@ const OPENERS = {
     DEPOSIT_MISSING: 'Let me check that deposit for you right now.',
     BOT_ADMIN_LOST: 'I ran a live permission check on your channels.',
     CHANNEL_HEALTH: 'I ran a live health check on your channels.',
-    ESCROW_LOCKED: 'Here\'s why part of your balance is in escrow.',
+    ESCROW_LOCKED: 'Here\'s how your balance and pending funds work.',
     ACCOUNT_STATUS: 'I checked your account status.',
     WALLET_BALANCE: 'Here is your live balance.',
   },
@@ -1030,7 +1369,7 @@ const OPENERS = {
     DEPOSIT_MISSING: 'আপনার ডিপোজিট এখনই চেক করছি।',
     BOT_ADMIN_LOST: 'আপনার চ্যানেলের এডমিন পারমিশন লাইভ চেক করেছি।',
     CHANNEL_HEALTH: 'আপনার চ্যানেলগুলো লাইভ চেক করেছি।',
-    ESCROW_LOCKED: 'আপনার ব্যালেন্সের কিছু অংশ কেন এসক্রোতে আছে দেখুন।',
+    ESCROW_LOCKED: 'আপনার ব্যালেন্স ও পেন্ডিং টাকার হিসাব দেখুন।',
     ACCOUNT_STATUS: 'আপনার একাউন্টের অবস্থা চেক করেছি।',
     WALLET_BALANCE: 'আপনার লাইভ ব্যালেন্স:',
   },
@@ -1042,16 +1381,18 @@ const OPENERS = {
     DEPOSIT_MISSING: 'Apnar deposit ta ekhoni check korchi.',
     BOT_ADMIN_LOST: 'Apnar channel er admin permission live check korechi.',
     CHANNEL_HEALTH: 'Apnar channel gulo live check korechi.',
-    ESCROW_LOCKED: 'Balance er kichu ongsho keno escrow te ache dekhen.',
+    ESCROW_LOCKED: 'Apnar balance ar pending takar hisab dekhen.',
     ACCOUNT_STATUS: 'Apnar account er obostha check korechi.',
     WALLET_BALANCE: 'Apnar live balance:',
   },
 };
+
 const LABELS = {
   en: { evidence: '🔎 What I found', cause: '🧠 Why this happened', steps: '🛠 What to do next' },
   bn: { evidence: '🔎 যা পেয়েছি', cause: '🧠 কেন হয়েছে', steps: '🛠 এখন কী করবেন' },
   banglish: { evidence: '🔎 Ja peyechi', cause: '🧠 Keno hoyeche', steps: '🛠 Ekhon ki korben' },
 };
+
 function synthesize(intent, facts, lang) {
   const L = LABELS[lang] || LABELS.en;
   const opener = (OPENERS[lang] || OPENERS.en)[intent] || OPENERS.en[intent] || 'Here is what I found.';
@@ -1061,20 +1402,19 @@ function synthesize(intent, facts, lang) {
   if (facts.steps.length) out += card(L.steps, facts.steps.map((x, i) => `${i + 1}. ${e(x)}`).join('\n'));
   return out.trim();
 }
+
 function greetingReply(s, lang) {
   const msg = lang === 'bn' ? 'আসসালামু আলাইকুম! আমি SR-Brain। আপনার সমস্যা নিজের ভাষায় লিখুন।'
     : lang === 'banglish' ? 'Assalamu alaikum! Ami SR-Brain. Apnar problem ta nijer moto likhen.'
       : 'Hi! I\'m SR-Brain. Describe your problem in your own words.';
   const ex = s.portal === 'ADVERTISER'
-    ? '• "amar ad keno reject hoise?"\n• "deposit 500tk bkash ashe nai"\n• "escrow e taka atke ache keno"'
+    ? '• "amar ad keno reject hoise?"\n• "deposit 500tk bkash ashe nai"\n• "amar balance koto?"'
     : '• "withdraw ekhono ashe nai"\n• "@mychannel e post keno delete hoise"\n• "bot admin ache ki?"';
   return `🤖 <b>SR-Brain</b>\n${e(msg)}\n\n` + card('💡 Examples', e(ex));
 }
+
 function rulesReply(s) { return s.portal === 'ADVERTISER' ? ADV_RULES : PUB_RULES; }
 
-/* =====================================================================
- * 17. SR-BRAIN — LAYER 6: CONFIDENCE GATE & PIPELINE
- * ===================================================================== */
 async function aiAudit(s, raw, result, facts, escalated) {
   try {
     await DB.fsAdd(DB_SCHEMA_MAP.firestore.aiAuditLogs, {
@@ -1083,6 +1423,7 @@ async function aiAudit(s, raw, result, facts, escalated) {
     });
   } catch (err) { log.warn('aiAudit failed', err.message); }
 }
+
 async function runSRBrain(chatId, user, s, raw) {
   const norm = normalize(raw);
   s._lastNorm = norm;
@@ -1133,9 +1474,6 @@ async function runSRBrain(chatId, user, s, raw) {
   return null;
 }
 
-/* =====================================================================
- * 18. LIVE HUMAN TICKETS
- * ===================================================================== */
 function adminTargets() {
   if (CONFIG.ADMIN_GROUP_ID) return [CONFIG.ADMIN_GROUP_ID];
   return [...new Set([CONFIG.BOT_OWNER_ID, ...CONFIG.AUTHORIZED_ADMIN_IDS].filter(Boolean))];
@@ -1146,11 +1484,18 @@ function userLabel(u) { return `${u.first_name || ''} ${u.last_name || ''}`.trim
 function buildDiagnosticReport(s, facts, result) {
   const lines = [];
   lines.push(`Portal: ${s.portal || 'none'} · Roles: ${s.roles?.role || 'unknown'}`);
-  if (s.portal === 'ADVERTISER' || s.roles?.advertiser) { const w = wallet(s.roles?.advertiser); lines.push(`Adv wallet: ${money(w.available)} / escrow ${money(w.escrow)}`); }
-  if (s.roles?.publisher) { const w = wallet(s.roles.publisher); lines.push(`Pub ${s.roles.publisher.pubId}: ${money(w.available)} / escrow ${money(w.escrow)}`); }
+  if (s.portal === 'ADVERTISER' || s.roles?.advertiser) {
+    const w = wallet(s.roles?.advertiser);
+    const advCode = s.roles?.advertiser?.advId || advDocId(s.userId);
+    lines.push(`Adv ${advCode}: ${moneyUsd(w.available)}`);
+  }
+  if (s.roles?.publisher) {
+    const w = wallet(s.roles.publisher);
+    lines.push(`Pub ${s.roles.publisher.pubId}: ${moneyBdt(w.available)} / pending ${moneyBdt(w.pendingEarnings || w.escrow)}`);
+  }
   if (result) lines.push(`AI intent: ${result.intent} (${result.confidence}%)`);
-  if (s.ctx.campaignId) lines.push(`Context campaign: #${s.ctx.campaignId}`);
-  if (s.ctx.orderId) lines.push(`Context order: #${s.ctx.orderId}`);
+  if (s.ctx.campaignId) lines.push(`Context campaign: ${s.ctx.campaignId}`);
+  if (s.ctx.orderId) lines.push(`Context order: ${s.ctx.orderId}`);
   if (s.ctx.channel) lines.push(`Context channel: @${s.ctx.channel}`);
   if (s.ctx.method) lines.push(`Payment method: ${s.ctx.method}`);
   if (facts?.evidence?.length) lines.push('Evidence:', ...facts.evidence.map((x) => `  • ${x}`));
@@ -1194,6 +1539,7 @@ async function notifyAdmins(ticketId, text, kb) {
   if (ids.length) DB.fsSet(DB_SCHEMA_MAP.firestore.tickets, ticketId, { admin_messages: FieldValue.arrayUnion(...ids) }).catch(() => {});
   return ids;
 }
+
 async function lookupTicketByAdminMsg(chatId, messageId) {
   const key = `${chatId}:${messageId}`;
   if (adminMsgToTicket.has(key)) return adminMsgToTicket.get(key);
@@ -1256,8 +1602,8 @@ async function claimTicket(q, ticketId) {
   if (outcome === 'missing') return ack(q, { text: 'Ticket not found.', show_alert: true });
   if (outcome === 'resolved') return ack(q, { text: 'Ticket is already resolved.', show_alert: true });
   if (outcome === 'taken') return ack(q, { text: `Already claimed by ${claimedBy}.`, show_alert: true });
-  await ack(q, { text: '🙋 Ticket claimed. Tap ✍️ Direct Reply or reply to this message.' });
-  await notifyAdmins(ticketId, card(`🙋 Ticket #${ticketId} Claimed`, `Claimed by <b>${e(name)}</b>. Other admins: hands off.`), KB.ticketAdmin(ticketId));
+  await ack(q, { text: '🙋 Ticket claimed. Tap Direct Reply or reply to this message.' });
+  await notifyAdmins(ticketId, card(`🙋 Ticket #${ticketId} Claimed`, `Claimed by <b>${e(name)}</b>.`), KB.ticketAdmin(ticketId));
   const t = await DB.fsGet(DB_SCHEMA_MAP.firestore.tickets, ticketId);
   if (t?.chat_id) send(t.chat_id, card('🙋 Agent Assigned', `A support agent is now handling ticket <code>#${e(ticketId)}</code>.`));
 }
@@ -1322,9 +1668,6 @@ async function resolveTicket(q, ticketId) {
   await send(t.chat_id, card('✅ Ticket Resolved', `Your ticket <code>#${e(ticketId)}</code> has been marked resolved by our support team. Thank you for your patience! 🙏\n\nSend /start anytime to open your portal again.`));
 }
 
-/* =====================================================================
- * 19. BOT INIT
- * ===================================================================== */
 const useWebhook = CONFIG.BOT_MODE === 'webhook';
 const bot = new TelegramBot(CONFIG.BOT_TOKEN, useWebhook ? { webHook: false } : { polling: { interval: 300, autoStart: false, params: { timeout: 30 } } });
 const stats = { startedAt: Date.now(), updates: 0, errors: 0, tickets: 0 };
@@ -1332,15 +1675,11 @@ const stats = { startedAt: Date.now(), updates: 0, errors: 0, tickets: 0 };
 bot.on('polling_error', (err) => { stats.errors++; log.error('polling_error', err.code || '', err.message); });
 bot.on('webhook_error', (err) => { stats.errors++; log.error('webhook_error', err.message); });
 
-/* =====================================================================
- * 20. CALLBACK QUERIES
- * ===================================================================== */
 bot.on('callback_query', async (q) => {
   stats.updates++;
   const userId = q.from.id;
   const data = String(q.data || '').slice(0, 64);
   try {
-    // ---- Admin ticket actions ----
     if (data.startsWith('tk:')) {
       if (!isAdmin(userId)) return ack(q, { text: '⛔ Admins only.', show_alert: true });
       const [, action, ticketId] = data.split(':');
@@ -1384,16 +1723,16 @@ bot.on('callback_query', async (q) => {
 
     const banner = ticketBanner(s);
     const renderers = {
-      'adv:wallet': () => advWallet(userId),
-      'adv:campaigns': () => advCampaigns(userId),
-      'adv:rejected': () => advRejected(userId),
-      'adv:deposits': () => advDeposits(userId),
+      'adv:wallet': () => advWallet(s),
+      'adv:campaigns': () => advCampaigns(s),
+      'adv:rejected': () => advRejected(s),
+      'adv:deposits': () => advDeposits(s),
       'adv:rules': async () => ADV_RULES,
       'pub:wallet': () => pubWallet(s),
       'pub:channels': () => pubChannels(s),
       'pub:orders': () => pubOrders(s),
       'pub:terminated': () => pubTerminated(s),
-      'pub:withdrawals': () => pubWithdrawals(userId),
+      'pub:withdrawals': () => pubWithdrawals(s),
       'pub:rules': async () => PUB_RULES,
     };
     const fn = renderers[data];
@@ -1410,9 +1749,6 @@ bot.on('callback_query', async (q) => {
   }
 });
 
-/* =====================================================================
- * 21. MESSAGES
- * ===================================================================== */
 bot.on('message', async (msg) => {
   stats.updates++;
   const from = msg.from;
@@ -1420,28 +1756,24 @@ bot.on('message', async (msg) => {
   const chatId = msg.chat.id;
   const text = typeof msg.text === 'string' ? msg.text.slice(0, 4000) : '';
   try {
-    // ---------- ADMIN SIDE ----------
     if (isAdmin(from.id)) {
       if (text === '/done') { adminReplyTarget.delete(from.id); return send(chatId, '✍️ Reply mode OFF.'); }
       if (text.startsWith('/resolve ')) {
         const tid = text.split(/\s+/)[1];
         return resolveTicket({ id: null, from, message: msg }, tid).catch(() => {});
       }
-      // Native reply to a ticket message
       if (msg.reply_to_message) {
         const tid = await lookupTicketByAdminMsg(chatId, msg.reply_to_message.message_id);
         if (tid) return deliverAdminReply(msg, tid);
       }
-      // Direct Reply mode
       const target = adminReplyTarget.get(from.id);
-      const inAdminChat = chatId === from.id || chatId === CONFIG.ADMIN_GROUP_ID;
+      const inAdminChat = chatId === from.id || (Number.isFinite(CONFIG.ADMIN_GROUP_ID) && chatId === CONFIG.ADMIN_GROUP_ID);
       if (target && inAdminChat && !text.startsWith('/')) return deliverAdminReply(msg, target);
-      if (chatId === CONFIG.ADMIN_GROUP_ID) return null; // ignore normal group chatter
-    } else if (chatId === CONFIG.ADMIN_GROUP_ID || msg.chat.type !== 'private') {
-      return null; // bot only serves users in private chat
+      if (Number.isFinite(CONFIG.ADMIN_GROUP_ID) && chatId === CONFIG.ADMIN_GROUP_ID) return null;
+    } else if ((Number.isFinite(CONFIG.ADMIN_GROUP_ID) && chatId === CONFIG.ADMIN_GROUP_ID) || msg.chat.type !== 'private') {
+      return null;
     }
 
-    // ---------- USER SIDE ----------
     const rl = allowRequest(from.id);
     if (!rl.ok) { if (rl.warn) send(chatId, '⏳ You are sending messages too fast. Please wait a few seconds.'); return null; }
 
@@ -1457,7 +1789,6 @@ bot.on('message', async (msg) => {
       return send(chatId, card('🔒 Ticket Locked', `Ticket <code>#${e(s.activeTicketId)}</code> can only be closed by a support agent once your issue is solved.`));
     }
 
-    // Live ticket: everything (text + media) goes to support
     if (s.activeTicketId) {
       await forwardUserToTicket(msg, s);
       return null;
@@ -1484,9 +1815,6 @@ bot.on('message', async (msg) => {
   }
 });
 
-/* =====================================================================
- * 22. EXPRESS SERVER (health + webhook)
- * ===================================================================== */
 const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
@@ -1516,9 +1844,6 @@ app.post(WEBHOOK_PATH, (req, res) => {
 });
 app.use((_req, res) => res.status(404).json({ ok: false, error: 'not_found' }));
 
-/* =====================================================================
- * 23. BOOT & ERROR BOUNDARIES
- * ===================================================================== */
 process.on('unhandledRejection', (reason) => { stats.errors++; log.error('unhandledRejection', reason); });
 process.on('uncaughtException', (err) => { stats.errors++; log.error('uncaughtException', err); });
 
@@ -1552,7 +1877,7 @@ boot().catch((err) => { log.error('Boot failed', err); process.exit(1); });
 
 async function shutdown(sig) {
   log.info(`${sig} received, shutting down`);
-  try { if (!useWebhook) await bot.stopPolling(); } catch { /* ignore */ }
+  try { if (!useWebhook) await bot.stopPolling(); } catch {}
   if (server) server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
 }
